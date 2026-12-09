@@ -81,8 +81,7 @@ The first visit shows a one-time setup page that creates the admin.
 - Ollama running with `ollama pull qwen2.5:7b-instruct`.
 - Vincent's machine: Postgres from the zip in `C:\dev\majlis-postgres`. Start it with
   `powershell -File C:\dev\majlis-postgres\start.ps1`.
-- Claude Code workspace files (`CLAUDE.md`, `.claude/`, `.impeccable/`) are **not tracked**. They are listed in
-  `.git/info/exclude`. Vincent keeps a backup in `C:\dev\Majlis-AI-private\`.
+- Personal editor and tool settings stay out of git through each person's own `.git/info/exclude`, not `.gitignore`.
 
 ## 7. Run and debug
 
