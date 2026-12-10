@@ -18,6 +18,8 @@ AI API is called.
 | `alignment.py` | Word alignment: torchaudio `MMS_FA` plus uroman romanization; assigns words to speaker turns |
 | `insights.py` | Ollama (`qwen2.5:7b-instruct`) returns the summary, decisions and action items as schema-constrained JSON |
 | `docx_export.py` | DOCX report writer (standard library only, Arabic written right-to-left) |
+| `chat.py` | Blueprint: "Ask" chat. This meeting = whole transcript to Qwen; all my meetings = `bge-m3` retrieval over `chat_chunks`, filtered by the same `READABLE_WHERE` as the reports. Answers cite numbered sources. Needs `ollama pull bge-m3` |
+| `graph.py` | Blueprint: People page (knowledge graph). Links speakers to people by saved voice fingerprint, then name; matches free-text task owners to people on read; rename and merge people. Same `READABLE_WHERE` permissions |
 | `templates/index.html`, `templates/script.js` | Single-page app (`script.js` is served at `/script.js`) |
 | `templates/login.html`, `static/auth.css` | Sign-in and first-run setup page |
 | `static/vendor/` | GSAP, Lucide and fonts served locally, so the UI works offline (a test enforces this) |

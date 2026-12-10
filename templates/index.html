@@ -460,6 +460,105 @@
             .group { box-shadow: none; border: 0.5px solid #bbb; break-inside: avoid-page;  }
         }
 
+        /* ---------- Playback: player bar, line play button, selection bubble, the word being spoken ---------- */
+        .keep-audio { margin-top: 18px; }
+        .player { display: flex; align-items: center; gap: 10px; padding: 8px 20px 8px 12px; border-bottom: 0.5px solid var(--hairline); }
+        .player-time { font-size: 12px; color: var(--ink-2); min-width: 34px; }
+        #player-seek { flex: 1; min-width: 80px; accent-color: var(--accent); }
+        .player-hint { font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+        .line-play { width: 26px; height: 26px; color: var(--accent-ink); align-self: center; }
+        .line-play svg { width: 15px; height: 15px; }
+        .transcript-card.is-playing { background: var(--accent-tint); }
+        .word.is-spoken { background: var(--accent); color: #fff; border-radius: 4px; box-shadow: 0 0 0 2px var(--accent); }
+        .transcript-card.is-cited { animation: cited 1.6s var(--ease); }
+        @keyframes cited { 0%, 40% { background: color-mix(in srgb, var(--sand) 55%, transparent); } }
+        .play-bubble { position: fixed; z-index: 40; height: 30px; padding: 0 12px; font-size: 13px; box-shadow: var(--shadow-float); }
+        .play-bubble svg { width: 14px; height: 14px; }
+        .play-bubble[hidden] { display: none; }
+
+        /* ---------- Ask (meeting chat) ---------- */
+        .ask-fab { position: fixed; right: 24px; bottom: 24px; z-index: 30; height: 44px; padding: 0 18px; font-size: 15px; box-shadow: var(--shadow-float); }
+        .ask-fab svg { width: 18px; height: 18px; }
+        .chat-panel {
+            position: fixed; right: 16px; bottom: 16px; top: 16px; z-index: 35; width: min(420px, calc(100vw - 32px));
+            display: flex; flex-direction: column; border-radius: var(--radius); background: var(--surface-solid); box-shadow: var(--shadow-float);
+        }
+        .chat-panel[hidden] { display: none; }
+        .chat-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 8px 20px; }
+        .chat-head h3 { font-size: 17px; font-weight: 600; }
+        .chat-scope { margin: 0 20px 8px; align-self: flex-start; }
+        .chat-scope button:disabled { opacity: 0.4; cursor: not-allowed; }
+        .chat-log { flex: 1; overflow-y: auto; padding: 8px 20px 16px; display: flex; flex-direction: column; gap: 14px; border-top: 0.5px solid var(--hairline); }
+        .chat-empty { color: var(--ink-2); font-size: 14px; padding-top: 8px; }
+        .chat-empty ul { list-style: none; margin: 10px 0 0; padding: 0; }
+        .chat-empty li { margin-top: 6px; }
+        .chat-empty button { color: var(--accent-ink); text-align: start; }
+        .chat-empty button:hover { text-decoration: underline; }
+        .msg-q { align-self: flex-end; max-width: 85%; background: var(--fill); padding: 8px 14px; border-radius: 16px 16px 4px 16px; font-size: 15px; }
+        .msg-a { font-size: 15px; line-height: 1.75; }
+        .msg-a p + p { margin-top: 8px; }
+        .msg-a.is-error { color: var(--danger); }
+        .msg-wait { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 14px; }
+        .msg-wait svg { width: 16px; height: 16px; }
+        .cite { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; margin: 0 2px; border-radius: 6px; vertical-align: 1px;
+                background: var(--accent-tint); color: var(--accent-ink); font: 600 12px/1 'Inter', sans-serif; font-variant-numeric: tabular-nums; }
+        .cite:hover { background: var(--accent); color: #fff; }
+        .sources { margin-top: 10px; display: flex; flex-direction: column; gap: 2px; }
+        .source { display: flex; gap: 10px; align-items: baseline; width: 100%; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; text-align: start; font-size: 13px; color: var(--ink-2); }
+        .source:hover { background: var(--fill); }
+        .source .cite { flex-shrink: 0; }
+        .source-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .source-text b { color: var(--ink); font-weight: 500; }
+        .chat-form { display: flex; align-items: flex-end; gap: 8px; padding: 12px 16px 16px; border-top: 0.5px solid var(--hairline); }
+        .chat-input { font: inherit; flex: 1; height: auto; min-height: 40px; max-height: 140px; padding: 9px 12px; resize: none; line-height: 1.5; font-size: 15px; }
+        .chat-send { width: 40px; height: 40px; padding: 0; flex-shrink: 0; }
+        .chat-send svg { width: 18px; height: 18px; }
+        @media (max-width: 760px) {
+            .ask-fab { right: 16px; bottom: calc(96px + env(safe-area-inset-bottom)); }
+            .chat-panel { inset: 8px; width: auto; z-index: 60; }
+            .player-hint { display: none; }
+        }
+        @media print { .ask-fab, .chat-panel, .player, .play-bubble, .line-play { display: none !important; } }
+
+        /* ---------- People graph ---------- */
+        .graph-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+        .graph-stage { position: relative; padding: 0; overflow: hidden; height: min(68vh, 640px); }
+        #graph-svg { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+        #graph-svg.is-panning { cursor: grabbing; }
+        .g-edge { stroke: var(--fill-strong); stroke-width: 1.2; }
+        .g-edge.is-lit { stroke: var(--accent); stroke-width: 2; }
+        .g-node { cursor: pointer; }
+        .g-node circle { stroke: var(--surface-solid); stroke-width: 2; }
+        .g-node text { font-size: 11px; fill: var(--ink-2); pointer-events: none; paint-order: stroke; stroke: var(--surface-solid); stroke-width: 3px; }
+        .g-node.person text { font-size: 13px; font-weight: 600; fill: var(--ink); }
+        .g-node.is-selected circle { stroke: var(--ink); stroke-width: 2.5; }
+        .g-node:focus { outline: none; }
+        .g-node:focus-visible circle { stroke: var(--accent); stroke-width: 3; }
+        #graph-svg.has-focus .g-node:not(.is-lit), #graph-svg.has-focus .g-edge:not(.is-lit) { opacity: 0.2; }
+        .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
+        .dot-person { background: var(--accent); } .g-node.person circle { fill: var(--accent); }
+        .dot-meeting { background: var(--ink-2); } .g-node.meeting circle { fill: var(--ink-2); }
+        .dot-task { background: var(--sand); } .g-node.task circle { fill: var(--sand); }
+        .dot-decision { background: #8e7cc3; } .g-node.decision circle { fill: #8e7cc3; }
+        .graph-empty[hidden] { display: none; }
+        .graph-legend { position: absolute; left: 14px; bottom: 12px; display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); background: var(--surface-solid); padding: 6px 10px; border-radius: 8px; box-shadow: 0 0 0 1px var(--hairline); }
+        .graph-empty { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--ink-2); font-size: 14px; padding: 24px; text-align: center; }
+        .graph-side { padding: 18px; display: flex; flex-direction: column; gap: 16px; font-size: 14px; max-height: min(68vh, 640px); overflow-y: auto; }
+        .graph-side h3 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+        .graph-side h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+        .graph-side ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+        .graph-side li button { text-align: start; width: 100%; padding: 6px 8px; border-radius: 8px; font: inherit; color: var(--ink); }
+        .graph-side li button:hover { background: var(--fill); }
+        .graph-side .muted { color: var(--ink-2); font-size: 13px; margin: 0; }
+        .graph-side .row { display: flex; gap: 8px; }
+        .graph-side .row .field { flex: 1; min-width: 0; }
+        @media (max-width: 900px) {
+            .graph-layout { grid-template-columns: 1fr; }
+            .graph-stage { height: 56vh; }
+            .graph-legend { flex-wrap: wrap; gap: 8px; right: 14px; }
+            .graph-side { max-height: none; }
+        }
+
         /* ---------- Toast (HUD) ---------- */
         #toast {
             position: fixed; top: 16px; left: 50%; z-index: 50; transform: translate(-50%, -160%);
@@ -536,6 +635,9 @@
             </button>
             <button onclick="switchView('history')" id="nav-history" class="nav-btn">
                 <i data-lucide="clock-3"></i><span>History</span>
+            </button>
+            <button onclick="switchView('graph')" id="nav-graph" class="nav-btn">
+                <i data-lucide="waypoints"></i><span>People</span>
             </button>
             {% endif %}
                         <button onclick="switchView('settings')" id="nav-settings" class="nav-btn">
@@ -635,6 +737,8 @@
                     <p>Each person reads aloud for about 20 seconds so Majlis can recognise their voice. Record one person at a time, close to the mic. Samples stay in this tab and are only sent with the analysis.</p>
                 </details>
 
+                <label class="check keep-audio"><input type="checkbox" id="keep-audio" checked>Keep the recording so I can play back parts of the transcript</label>
+
                 <div class="actions-end">
                     <p id="analyze-hint" aria-live="polite"></p>
                     <button id="btn-analyze" onclick="analyze()" disabled class="btn btn-primary btn-lg">Begin Analysis</button>
@@ -723,6 +827,14 @@
                             <input type="search" id="transcript-search" oninput="filterTranscript()" placeholder="Search" aria-label="Search transcript">
                         </div>
                     </div>
+                    <div class="player" id="player" hidden>
+                        <button type="button" class="icon-btn" id="player-toggle" onclick="togglePlayer()" aria-label="Play recording"><i data-lucide="play"></i></button>
+                        <span class="num player-time" id="player-time">0:00</span>
+                        <input type="range" id="player-seek" min="0" max="0" step="0.1" value="0" aria-label="Position in the recording" oninput="seekPlayer(this.value)">
+                        <span class="num player-time" id="player-duration">0:00</span>
+                        <span class="player-hint">Select words to hear them</span>
+                        <audio id="meeting-audio" preload="metadata"></audio>
+                    </div>
                     <div id="transcript" class="arabic" dir="auto"></div>
                     <p class="no-matches" id="no-matches">No lines match your search.</p>
                 </div>
@@ -761,6 +873,33 @@
                     </select>
                 </div>
                 <div class="group" id="history-list"></div>
+            </section>
+
+            <!-- PEOPLE: knowledge graph across meetings -->
+            <section id="view-graph" class="view-section">
+                <div class="page-head">
+                    <div>
+                        <h2 class="large-title">People</h2>
+                        <p class="page-sub">Who met, what was decided and who owns which task, across your meetings</p>
+                    </div>
+                    <div class="head-actions">
+                        <div class="seg graph-filter" role="group" aria-label="What to show">
+                            <button type="button" data-kind="task" aria-pressed="true" onclick="toggleGraphKind('task')">Tasks</button>
+                            <button type="button" data-kind="decision" aria-pressed="false" onclick="toggleGraphKind('decision')">Decisions</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="graph-layout">
+                    <div class="group graph-stage">
+                        <svg id="graph-svg" role="img" aria-label="Graph of people, meetings, tasks and decisions"></svg>
+                        <div class="graph-legend" aria-hidden="true">
+                            <span><i class="dot dot-person"></i>Person</span><span><i class="dot dot-meeting"></i>Meeting</span>
+                            <span><i class="dot dot-task"></i>Task</span><span><i class="dot dot-decision"></i>Decision</span>
+                        </div>
+                        <p class="graph-empty" id="graph-empty" hidden>Analyse a meeting with named speakers and the people appear here.</p>
+                    </div>
+                    <aside class="group graph-side" id="graph-side"></aside>
+                </div>
             </section>
 
             <!-- ADMIN -->
@@ -860,6 +999,27 @@
         </menu>
     </form>
 </dialog>
+
+<button type="button" class="btn btn-primary play-bubble" id="play-selection" hidden onmousedown="event.preventDefault()" onclick="playSelection()"><i data-lucide="play"></i>Play</button>
+
+{% if g.user.role_id != 1 %}
+<button type="button" class="btn btn-primary ask-fab" id="ask-fab" onclick="openChat()" aria-controls="chat" aria-expanded="false"><i data-lucide="message-circle-question"></i>Ask</button>
+<aside id="chat" class="chat-panel" hidden aria-label="Ask about meetings">
+    <div class="chat-head">
+        <h3>Ask about meetings</h3>
+        <button type="button" class="icon-btn" onclick="closeChat()" aria-label="Close"><i data-lucide="x"></i></button>
+    </div>
+    <div class="seg chat-scope" role="group" aria-label="Which meetings to ask about">
+        <button type="button" data-scope="meeting" aria-pressed="true" onclick="setChatScope('meeting')">This meeting</button>
+        <button type="button" data-scope="all" aria-pressed="false" onclick="setChatScope('all')">All my meetings</button>
+    </div>
+    <div class="chat-log" id="chat-log" aria-live="polite"></div>
+    <form class="chat-form" id="chat-form" onsubmit="sendChat(event)">
+        <textarea class="field chat-input" id="chat-input" rows="1" dir="auto" maxlength="1000" placeholder="Ask a question" aria-label="Your question"></textarea>
+        <button type="submit" class="btn btn-primary chat-send" id="chat-send" aria-label="Send question"><i data-lucide="arrow-up"></i></button>
+    </form>
+</aside>
+{% endif %}
 
 <div id="toast" role="status" aria-live="polite">
     <i data-lucide="check-circle-2" class="ok"></i>

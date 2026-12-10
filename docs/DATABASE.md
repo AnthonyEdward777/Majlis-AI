@@ -18,9 +18,11 @@ Host `localhost`, port `5432`, database `majlis`, user `majlis`.
 They follow the ER diagram in the SRS presentation.
 - `roles`: 1 Admin, 2 Executive, 3 Normal User (seeded automatically).
 - `users`: username, email, password hash, `role_id`, `executive_id` (a Normal User's Executive, empty otherwise), active flag, failed-login counter and lockout.
-- `meetings`: one row per analysis (owner, title, original file name, summary, duration, upload date). The audio file itself is deleted after processing.
+- `meetings`: one row per analysis (owner, title, original file name, summary, duration, upload date). The audio file is deleted after processing unless the user ticked "Keep the recording": then `audio_path` names the file in `recordings/` (gitignored), which is deleted together with the meeting. `chat_indexed` is false until the meeting's chat search pieces are built, and again after any edit.
 - `speakers`: one row per speaker in a meeting; `speaker_label` is the diarization label until a user renames it.
-- `transcripts`: one row per speaker turn (`meeting_id`, `speaker_id`, `seq`, `text`, `start_time`, `end_time`), i.e. who said what and when.
+- `transcripts`: one row per speaker turn (`meeting_id`, `speaker_id`, `seq`, `text`, `start_time`, `end_time`), i.e. who said what and when. `word_times` holds `[start, end]` per word of the aligned text, for playback.
+- `chat_chunks`: the meeting chat's search pieces (each transcript line with its neighbours, plus summary, decisions and action items) with their `bge-m3` embedding. Rebuilt on the first question after a change.
+- `people`: one person per account across meetings (People graph), with `voice`, their saved speaker fingerprint (ReDimNet2, from the enrollment sample). `speakers.person_id` links each meeting's speaker to a person: by voice first (cosine ≥ 0.6), then by name. Task owners are matched to people when the graph is read, not stored.
 - `decisions` and `action_items` (description, responsible person, deadline): extracted by the local LLM.
 - `audit_log`: sign-ins, failed sign-ins, account, role and team changes, meeting edits and deletions.
 

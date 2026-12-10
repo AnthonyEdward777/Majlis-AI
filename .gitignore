@@ -8,6 +8,8 @@ uploads/
 
 # Uploaded test recordings
 /uploads/
+# Meeting recordings kept for playback (private)
+/recordings/
 
 # Python virtual environment and cache
 /.venv/

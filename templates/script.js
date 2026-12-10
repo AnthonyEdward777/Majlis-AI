@@ -26,6 +26,7 @@ const pageTitles = {
     loading: 'New Analysis',
     results: 'Meeting Report',
     history: 'History',
+    graph: 'People',
     admin: 'Admin',
     settings: 'Settings'
 };
@@ -115,9 +116,12 @@ function switchView(viewId) {
     if (viewId === 'dashboard') renderDashboard();
     if (viewId === 'history') renderHistory();
     if (viewId === 'admin') renderAdmin();
+    if (viewId === 'graph') renderGraph();
 
     const changed = viewId !== currentView;
     currentView = viewId;
+    if (viewId !== 'results') { stopAudio(); hideBubble(); }
+    if (typeof syncChatScope === 'function') syncChatScope();
 
     document.querySelectorAll('.view-section').forEach(el => el.classList.remove('active'));
     const target = document.getElementById(`view-${viewId}`);
@@ -774,6 +778,7 @@ async function analyze() {
 
     const formData = new FormData();
     formData.append('audio', file);
+    formData.append('keep_audio', document.getElementById('keep-audio').checked ? '1' : '0');
     speakers.forEach(s => {
         formData.append('speaker_name', s.name.trim());
         formData.append('speaker_sample', s.sample, `speaker-${s.id}.wav`);
@@ -909,6 +914,7 @@ function renderReport(report) {
     document.getElementById('transcript-search').value = '';
     document.getElementById('no-matches').style.display = 'none';
     const editable = mine && !report.unsaved;
+    const playable = setupPlayer(report);
 
     report.lines.forEach(line => {
         const speaker = formatSpeakerName(line.speaker, report.speakerNames);
@@ -918,6 +924,8 @@ function renderReport(report) {
 
         const card = document.createElement('div');
         card.className = 'transcript-card';
+        if (line.id != null) card.dataset.lineId = line.id;
+        card._line = line;
 
         const avatar = document.createElement('div');
         avatar.className = 'avatar';
@@ -954,6 +962,15 @@ function renderReport(report) {
         text.setAttribute('data-original-text', line.text);
 
         meta.append(badge, timing);
+        if (playable && hasTimes(line)) {
+            const play = el('button', 'icon-btn line-play');
+            play.type = 'button';
+            play.setAttribute('aria-label', `Play what ${speaker.name} said at ${timing.textContent}`);
+            play.title = 'Play this line';
+            play.innerHTML = '<i data-lucide="play"></i>';
+            play.onclick = () => playRange(Number(line.start), Number(line.end));
+            meta.appendChild(play);
+        }
         if (editable) {
             const edit = el('button', 'btn btn-quiet card-edit', 'Edit');
             edit.type = 'button';
@@ -973,6 +990,193 @@ function renderReport(report) {
     }
     lucide.createIcons();
 }
+
+// ---------------------------------------------------------------------------
+// Playback: play a line, play a selection, light up the word being spoken
+// ---------------------------------------------------------------------------
+const audioEl = document.getElementById('meeting-audio');
+const bubble = document.getElementById('play-selection');
+let stopAt = null;        // seconds: pause here (playing a line or a selection)
+let spokenCard = null;    // transcript card whose words are wrapped in spans right now
+let spokenWord = null;
+let bubbleRange = null;   // [start, end] seconds of the current selection
+
+function hasTimes(line) {
+    return Number.isFinite(Number(line.start)) && Number.isFinite(Number(line.end)) && Number(line.end) > Number(line.start);
+}
+
+function setupPlayer(report) {
+    stopAudio();
+    hideBubble();
+    const playable = Boolean(report.hasAudio && !report.unsaved);
+    document.getElementById('player').hidden = !playable;
+    if (playable) {
+        audioEl.src = `/api/reports/${encodeURIComponent(report.id)}/audio`;
+    } else {
+        audioEl.removeAttribute('src');
+        audioEl.load();
+    }
+    document.getElementById('player-time').textContent = '0:00';
+    document.getElementById('player-seek').value = 0;
+    return playable;
+}
+
+function stopAudio() {
+    if (!audioEl.paused) audioEl.pause();
+    stopAt = null;
+    clearSpoken();
+}
+
+function playRange(start, end) {
+    if (!audioEl.src) return;
+    stopAt = end;
+    audioEl.currentTime = Math.max(0, start);
+    audioEl.play().catch(() => showToast("The recording couldn't be played in this browser.", true));
+}
+
+function togglePlayer() {
+    if (audioEl.paused) { stopAt = null; audioEl.play().catch(() => showToast("The recording couldn't be played in this browser.", true)); }
+    else audioEl.pause();
+}
+
+function seekPlayer(value) {
+    stopAt = null;
+    audioEl.currentTime = Number(value);
+}
+
+// The aligned words of a line, if its text still matches them one-to-one (an edited line may not).
+function lineWords(line) {
+    const words = (line.text || '').split(/\s+/).filter(Boolean);
+    return Array.isArray(line.wordTimes) && line.wordTimes.length === words.length ? words : null;
+}
+
+function clearSpoken() {
+    if (spokenCard) {
+        spokenCard.classList.remove('is-playing');
+        const text = spokenCard.querySelector('.transcript-text');
+        if (text && !text.hidden) { text.textContent = text.getAttribute('data-original-text'); }
+        spokenCard = null;
+        spokenWord = null;
+        if (document.getElementById('transcript-search').value.trim()) filterTranscript();
+    }
+}
+
+function markSpoken(t) {
+    const cards = document.querySelectorAll('#transcript .transcript-card');
+    const card = Array.from(cards).find(c => c._line && hasTimes(c._line) && t >= Number(c._line.start) && t < Number(c._line.end));
+    if (card !== spokenCard) {
+        clearSpoken();
+        if (!card) return;
+        spokenCard = card;
+        card.classList.add('is-playing');
+        const text = card.querySelector('.transcript-text');
+        const words = lineWords(card._line);
+        if (words && !text.hidden) {
+            text.replaceChildren(...words.flatMap((w, i) => {
+                const span = el('span', 'word', w);
+                return i ? [document.createTextNode(' '), span] : [span];
+            }));
+        }
+        const box = document.getElementById('transcript');
+        const top = card.offsetTop - box.offsetTop;
+        if (top < box.scrollTop || top > box.scrollTop + box.clientHeight - 60) box.scrollTo({ top: top - 40, behavior: reduceMotion ? 'auto' : 'smooth' });
+    }
+    const times = card?._line.wordTimes;
+    const spans = card?.querySelectorAll('.word');
+    if (!spans?.length || !times) return;
+    let index = -1;
+    for (let i = 0; i < times.length && times[i][0] <= t; i++) index = i;
+    const word = spans[index] || null;
+    if (word !== spokenWord) {
+        spokenWord?.classList.remove('is-spoken');
+        word?.classList.add('is-spoken');
+        spokenWord = word;
+    }
+}
+
+audioEl.addEventListener('timeupdate', () => {
+    const t = audioEl.currentTime;
+    if (stopAt != null && t >= stopAt) { audioEl.pause(); stopAt = null; }
+    document.getElementById('player-time').textContent = formatTime(t);
+    document.getElementById('player-seek').value = t;
+    if (!audioEl.paused) markSpoken(t);
+});
+audioEl.addEventListener('loadedmetadata', () => {
+    document.getElementById('player-seek').max = audioEl.duration || 0;
+    document.getElementById('player-duration').textContent = formatTime(audioEl.duration || 0);
+});
+['play', 'pause', 'ended'].forEach(type => audioEl.addEventListener(type, () => {
+    const playing = !audioEl.paused;
+    const btn = document.getElementById('player-toggle');
+    btn.innerHTML = `<i data-lucide="${playing ? 'pause' : 'play'}"></i>`;
+    btn.setAttribute('aria-label', playing ? 'Pause recording' : 'Play recording');
+    lucide.createIcons();
+    if (!playing) clearSpoken();
+}));
+audioEl.addEventListener('error', () => {
+    if (audioEl.getAttribute('src')) document.getElementById('player').hidden = true;
+});
+
+// Time (seconds) at a character position inside a line's text: exact when the words are aligned, else proportional.
+function timeAt(card, node, offset, isEnd) {
+    const line = card._line;
+    const textEl = card.querySelector('.transcript-text');
+    const range = document.createRange();
+    range.setStart(textEl, 0);
+    range.setEnd(node, offset);
+    const pos = range.toString().length;
+    const words = lineWords(line);
+    if (words) {
+        let charEnd = 0;
+        for (let i = 0; i < words.length; i++) {
+            const charStart = line.text.indexOf(words[i], charEnd);
+            charEnd = charStart + words[i].length;
+            // The end of a selection that stops just before a word belongs to the previous word.
+            if (isEnd ? pos <= charEnd : pos < charEnd) return line.wordTimes[i][isEnd ? 1 : 0];
+        }
+        return line.wordTimes[words.length - 1][1];
+    }
+    const share = Math.min(1, pos / Math.max(1, line.text.length));
+    return Number(line.start) + share * (Number(line.end) - Number(line.start));
+}
+
+function hideBubble() {
+    bubble.hidden = true;
+    bubbleRange = null;
+}
+
+function updateBubble() {
+    const sel = window.getSelection();
+    if (!audioEl.getAttribute('src') || !sel.rangeCount || sel.isCollapsed) { hideBubble(); return; }
+    const range = sel.getRangeAt(0);
+    const cardOf = node => (node.nodeType === 1 ? node : node.parentElement)?.closest('#transcript .transcript-card');
+    const textOf = node => (node.nodeType === 1 ? node : node.parentElement)?.closest('.transcript-text');
+    if (chatPanel && !chatPanel.hidden && chatPanel.contains(range.commonAncestorContainer)) { hideBubble(); return; }
+    const startCard = cardOf(range.startContainer), endCard = cardOf(range.endContainer);
+    if (!startCard || !endCard || !textOf(range.startContainer) || !textOf(range.endContainer)
+        || !hasTimes(startCard._line) || !hasTimes(endCard._line)) { hideBubble(); return; }
+    const start = timeAt(startCard, range.startContainer, range.startOffset, false);
+    const end = timeAt(endCard, range.endContainer, range.endOffset, true);
+    if (!(end > start)) { hideBubble(); return; }
+    bubbleRange = [start, end];
+    const rect = range.getBoundingClientRect();
+    bubble.hidden = false;
+    const width = bubble.offsetWidth;
+    bubble.style.left = `${Math.min(window.innerWidth - width - 8, Math.max(8, rect.left + rect.width / 2 - width / 2))}px`;
+    bubble.style.top = `${rect.top > 48 ? rect.top - 40 : rect.bottom + 8}px`;
+    bubble.setAttribute('aria-label', `Play the selected words (${formatTime(start)} to ${formatTime(end)})`);
+}
+
+function playSelection() {
+    const range = bubbleRange;
+    window.getSelection().removeAllRanges(); // otherwise the bubble returns on the next selection change
+    hideBubble();
+    if (range) playRange(range[0], range[1]);
+}
+
+document.addEventListener('selectionchange', () => { if (currentView === 'results') updateBubble(); });
+mainEl.addEventListener('scroll', hideBubble, { passive: true });
+document.getElementById('transcript').addEventListener('scroll', hideBubble, { passive: true });
 
 // Re-read the saved report after a change so the page shows exactly what the server stored.
 function adoptReport(full) {
@@ -1350,6 +1554,488 @@ if (addUserForm) {
             renderAdmin();
         } catch (error) { errorEl.textContent = error.message; }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Ask (meeting chat): this meeting, or all meetings the user may read
+// ---------------------------------------------------------------------------
+const chatPanel = document.getElementById('chat');   // absent for Admins
+const chatLog = document.getElementById('chat-log');
+const chatInput = document.getElementById('chat-input');
+const chatThreads = { meeting: { reportId: null, turns: [] }, all: { turns: [] } };
+let chatScope = 'meeting';
+let chatBusy = false;
+
+const CHAT_EXAMPLES = {
+    meeting: ['What was decided?', 'Who is responsible for what, and by when?', 'Did anyone disagree?'],
+    all: ['What did we decide about the budget?', 'Which action items are still open?', 'When did we last discuss hiring?']
+};
+
+function meetingScopeAvailable() {
+    return currentView === 'results' && currentReport && !currentReport.unsaved;
+}
+
+function syncChatScope() {
+    if (!chatPanel) return;
+    const canMeeting = meetingScopeAvailable();
+    const meetingBtn = chatPanel.querySelector('[data-scope=meeting]');
+    meetingBtn.disabled = !canMeeting;
+    meetingBtn.title = canMeeting ? '' : 'Open a saved meeting report to ask about it';
+    if (!canMeeting && chatScope === 'meeting') chatScope = 'all';
+    // A different report starts a fresh "this meeting" conversation.
+    if (canMeeting && chatThreads.meeting.reportId !== currentReport.id) {
+        chatThreads.meeting = { reportId: currentReport.id, turns: [] };
+    }
+    chatPanel.querySelectorAll('.chat-scope button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.scope === chatScope)));
+    if (!chatPanel.hidden) renderChat();
+}
+
+function setChatScope(scope) {
+    if (scope === 'meeting' && !meetingScopeAvailable()) return;
+    chatScope = scope;
+    syncChatScope();
+    chatInput.focus();
+}
+
+function openChat() {
+    hideBubble();
+    chatScope = meetingScopeAvailable() ? 'meeting' : 'all';
+    chatPanel.hidden = false;
+    document.getElementById('ask-fab').hidden = true;
+    document.getElementById('ask-fab').setAttribute('aria-expanded', 'true');
+    syncChatScope();
+    renderChat();
+    if (animate) gsap.from(chatPanel, { autoAlpha: 0, y: 12, duration: 0.25, ease: 'power2.out', clearProps: 'transform,visibility' });
+    chatInput.focus();
+}
+
+function closeChat() {
+    chatPanel.hidden = true;
+    const fab = document.getElementById('ask-fab');
+    fab.hidden = false;
+    fab.setAttribute('aria-expanded', 'false');
+    fab.focus();
+}
+
+// The answer as text with each [n] turned into a button that jumps to that source.
+function answerNodes(text, citations) {
+    const byN = new Map(citations.map(c => [c.n, c]));
+    return text.split(/\n{2,}/).filter(p => p.trim()).map(paragraph => {
+        const p = el('p');
+        p.dir = 'auto';
+        let last = 0;
+        for (const match of paragraph.matchAll(/\[(\d+(?:\s*[,،]\s*\d+)*)\]/g)) {
+            p.append(paragraph.slice(last, match.index));
+            match[1].split(/\s*[,،]\s*/).map(Number).forEach(n => {
+                const c = byN.get(n);
+                if (c) p.append(citeButton(c));
+            });
+            last = match.index + match[0].length;
+        }
+        p.append(paragraph.slice(last));
+        return p;
+    });
+}
+
+function citeButton(c) {
+    const b = el('button', 'cite num', String(c.n));
+    b.type = 'button';
+    b.setAttribute('aria-label', `Source ${c.n}: ${c.lineId ? `${formatSpeakerName(c.speaker).name} at ${formatTime(c.start || 0)}` : c.title}`);
+    b.onclick = () => goToSource(c);
+    return b;
+}
+
+function sourceRow(c, showTitle) {
+    const row = el('button', 'source');
+    row.type = 'button';
+    const text = el('span', 'source-text');
+    text.dir = 'auto';
+    const who = c.lineId ? `${formatSpeakerName(c.speaker).name} ${formatTime(c.start || 0)}` : '';
+    if (showTitle) text.append(el('b', '', c.title), ' ');
+    if (who) text.append(el('b', '', who), ' ');
+    text.append(c.text || '');
+    row.append(el('span', 'cite num', String(c.n)), text);
+    row.onclick = () => goToSource(c);
+    return row;
+}
+
+async function goToSource(c) {
+    if (!(currentView === 'results' && currentReport && String(currentReport.id) === String(c.meetingId))) {
+        await openReport(c.meetingId, true);
+    }
+    if (window.matchMedia('(max-width: 760px)').matches) closeChat();
+    if (c.lineId == null) {
+        document.getElementById('summary').scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+        return;
+    }
+    const card = document.querySelector(`#transcript .transcript-card[data-line-id="${CSS.escape(String(c.lineId))}"]`);
+    if (!card) { showToast('That line was changed or removed since the answer.', true); return; }
+    card.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+    card.classList.remove('is-cited');
+    void card.offsetWidth; // restart the highlight animation
+    card.classList.add('is-cited');
+    if (audioEl.getAttribute('src') && hasTimes(card._line)) playRange(Number(card._line.start), Number(card._line.end));
+}
+
+function renderChat() {
+    const thread = chatThreads[chatScope];
+    if (!thread.turns.length) {
+        const empty = el('div', 'chat-empty');
+        empty.append(el('p', '', chatScope === 'meeting'
+            ? 'Ask anything about this meeting. Answers point to the exact lines.'
+            : 'Ask across every meeting you can open. Answers point to the meeting and line.'));
+        const list = el('ul');
+        CHAT_EXAMPLES[chatScope].forEach(q => {
+            const b = el('button', '', q);
+            b.type = 'button';
+            b.onclick = () => { chatInput.value = q; sendChat(); };
+            const li = el('li');
+            li.append(b);
+            list.append(li);
+        });
+        empty.append(list);
+        chatLog.replaceChildren(empty);
+        return;
+    }
+    chatLog.replaceChildren(...thread.turns.flatMap(turn => {
+        const q = el('div', 'msg-q', turn.question);
+        q.dir = 'auto';
+        let a;
+        if (turn.pending) {
+            a = el('div', 'msg-wait');
+            a.innerHTML = '<i data-lucide="loader-circle" class="spin"></i>';
+            a.append(chatScope === 'all' ? 'Searching your meetings' : 'Reading the transcript');
+        } else if (turn.error) {
+            a = el('div', 'msg-a is-error', turn.error);
+        } else {
+            a = el('div', 'msg-a arabic');
+            a.append(...answerNodes(turn.answer, turn.citations));
+            if (turn.citations.length) {
+                const sources = el('div', 'sources');
+                sources.append(...turn.citations.map(c => sourceRow(c, chatScope === 'all')));
+                a.append(sources);
+            }
+        }
+        return [q, a];
+    }));
+    lucide.createIcons();
+    chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+async function sendChat(event) {
+    event?.preventDefault();
+    const question = chatInput.value.trim();
+    if (!question || chatBusy) return;
+    const scope = chatScope;
+    const thread = chatThreads[scope];
+    const history = thread.turns.filter(t => t.answer).flatMap(t => [
+        { role: 'user', content: t.question }, { role: 'assistant', content: t.answer }]);
+    const turn = { question, pending: true };
+    thread.turns.push(turn);
+    chatInput.value = '';
+    chatBusy = true;
+    document.getElementById('chat-send').disabled = true;
+    renderChat();
+    try {
+        const path = scope === 'meeting' ? `/api/reports/${encodeURIComponent(thread.reportId)}/chat` : '/api/chat';
+        const data = await api('POST', path, { question, history });
+        Object.assign(turn, { answer: data.answer, citations: data.citations || [] });
+    } catch (error) {
+        turn.error = error.message || 'The question could not be answered.';
+    } finally {
+        turn.pending = false;
+        chatBusy = false;
+        document.getElementById('chat-send').disabled = false;
+        if (chatScope === scope && chatThreads[scope] === thread) renderChat();
+    }
+}
+
+if (chatPanel) {
+    chatInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) sendChat(e);
+    });
+    chatInput.addEventListener('input', () => {
+        chatInput.style.height = 'auto';
+        chatInput.style.height = `${chatInput.scrollHeight}px`;
+    });
+    chatPanel.addEventListener('keydown', e => { if (e.key === 'Escape') closeChat(); });
+}
+
+// ---------------------------------------------------------------------------
+// People: knowledge graph of people, meetings, tasks and decisions
+// ---------------------------------------------------------------------------
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const graphSvg = document.getElementById('graph-svg');
+let graphData = { nodes: [], edges: [] };
+let graphKinds = new Set(['task']);
+let graphSelected = null;
+let graphView = { x: 0, y: 0, w: 1000, h: 700 };
+
+function make(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    Object.assign(node, props);
+    node.append(...children.filter(c => c != null));
+    return node;
+}
+
+async function renderGraph() {
+    if (!graphSvg) return;
+    try {
+        const res = await fetch('/api/graph');
+        if (!res.ok) throw new Error();
+        graphData = await res.json();
+    } catch { showToast('Could not load the graph.', true); return; }
+    if (graphSelected && !graphData.nodes.some(n => n.id === graphSelected)) graphSelected = null;
+    drawGraph();
+}
+
+function toggleGraphKind(kind) {
+    graphKinds.has(kind) ? graphKinds.delete(kind) : graphKinds.add(kind);
+    document.querySelectorAll('.graph-filter button').forEach(b => b.setAttribute('aria-pressed', String(graphKinds.has(b.dataset.kind))));
+    drawGraph();
+}
+
+function visibleGraph() {
+    const nodes = graphData.nodes.filter(n => n.type === 'person' || n.type === 'meeting' || graphKinds.has(n.type));
+    const ids = new Set(nodes.map(n => n.id));
+    return { nodes, edges: graphData.edges.filter(e => ids.has(e.source) && ids.has(e.target)) };
+}
+
+// shortcut: plain O(n²) force layout, run once per draw; fine for a few hundred nodes, use a quadtree beyond that.
+function layoutGraph(nodes, edges) {
+    const pos = new Map(nodes.map((n, i) => {
+        const a = (i / Math.max(nodes.length, 1)) * Math.PI * 2;
+        const r = n.type === 'person' ? 120 : n.type === 'meeting' ? 240 : 360;
+        return [n.id, { x: Math.cos(a) * r, y: Math.sin(a) * r, vx: 0, vy: 0 }];
+    }));
+    const list = [...pos.values()];
+    for (let step = 0; step < 300; step++) {
+        const heat = 1 - step / 300;
+        for (let i = 0; i < list.length; i++) {
+            for (let j = i + 1; j < list.length; j++) {
+                const a = list[i], b = list[j];
+                let dx = a.x - b.x, dy = a.y - b.y;
+                const d2 = Math.max(dx * dx + dy * dy, 25);
+                const f = 2400 / d2;
+                dx *= f / Math.sqrt(d2); dy *= f / Math.sqrt(d2);
+                a.vx += dx; a.vy += dy; b.vx -= dx; b.vy -= dy;
+            }
+        }
+        for (const e of edges) {
+            const a = pos.get(e.source), b = pos.get(e.target);
+            const dx = b.x - a.x, dy = b.y - a.y;
+            const d = Math.sqrt(dx * dx + dy * dy) || 1;
+            const f = (d - 90) * 0.02;
+            a.vx += dx / d * f; a.vy += dy / d * f; b.vx -= dx / d * f; b.vy -= dy / d * f;
+        }
+        for (const p of list) {
+            p.vx -= p.x * 0.004; p.vy -= p.y * 0.004;  // gentle pull to the centre keeps islands close
+            p.x += Math.max(-20, Math.min(20, p.vx)) * heat;
+            p.y += Math.max(-20, Math.min(20, p.vy)) * heat;
+            p.vx *= 0.5; p.vy *= 0.5;
+        }
+    }
+    return pos;
+}
+
+function shortLabel(text, max) {
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function drawGraph() {
+    const { nodes, edges } = visibleGraph();
+    graphSvg.replaceChildren();
+    document.getElementById('graph-empty').hidden = nodes.some(n => n.type === 'person');
+    const pos = layoutGraph(nodes, edges);
+    if (nodes.length) {
+        const xs = [...pos.values()].map(p => p.x), ys = [...pos.values()].map(p => p.y);
+        const pad = 80;
+        graphView = { x: Math.min(...xs) - pad, y: Math.min(...ys) - pad, w: Math.max(...xs) - Math.min(...xs) + pad * 2, h: Math.max(...ys) - Math.min(...ys) + pad * 2 };
+    }
+    applyGraphView();
+
+    const edgeLayer = document.createElementNS(SVG_NS, 'g');
+    const nodeLayer = document.createElementNS(SVG_NS, 'g');
+    for (const e of edges) {
+        const a = pos.get(e.source), b = pos.get(e.target);
+        const line = document.createElementNS(SVG_NS, 'line');
+        line.setAttribute('class', 'g-edge');
+        line.setAttribute('x1', a.x); line.setAttribute('y1', a.y);
+        line.setAttribute('x2', b.x); line.setAttribute('y2', b.y);
+        line.dataset.source = e.source; line.dataset.target = e.target;
+        edgeLayer.append(line);
+    }
+    const radius = { person: 14, meeting: 10, task: 7, decision: 7 };
+    for (const n of nodes) {
+        const p = pos.get(n.id);
+        const g = document.createElementNS(SVG_NS, 'g');
+        g.setAttribute('class', `g-node ${n.type}`);
+        g.setAttribute('transform', `translate(${p.x} ${p.y})`);
+        g.setAttribute('tabindex', '0');
+        g.setAttribute('role', 'button');
+        g.setAttribute('aria-label', `${n.type}: ${n.label}`);
+        g.dataset.id = n.id;
+        const circle = document.createElementNS(SVG_NS, 'circle');
+        circle.setAttribute('r', radius[n.type]);
+        const text = document.createElementNS(SVG_NS, 'text');
+        text.setAttribute('y', radius[n.type] + 14);
+        text.setAttribute('text-anchor', 'middle');
+        text.textContent = shortLabel(n.label, n.type === 'person' ? 24 : 28);
+        g.append(circle, text);
+        g.addEventListener('click', () => selectGraphNode(n.id));
+        g.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectGraphNode(n.id); } });
+        nodeLayer.append(g);
+    }
+    graphSvg.append(edgeLayer, nodeLayer);
+    highlightGraph();
+    renderGraphSide();
+}
+
+function applyGraphView() {
+    graphSvg.setAttribute('viewBox', `${graphView.x} ${graphView.y} ${graphView.w} ${graphView.h}`);
+}
+
+function neighbours(id) {
+    const ids = new Set([id]);
+    for (const e of graphData.edges) {
+        if (e.source === id) ids.add(e.target);
+        if (e.target === id) ids.add(e.source);
+    }
+    return ids;
+}
+
+function highlightGraph() {
+    const lit = graphSelected ? neighbours(graphSelected) : null;
+    graphSvg.classList.toggle('has-focus', !!lit);
+    graphSvg.querySelectorAll('.g-node').forEach(g => {
+        g.classList.toggle('is-lit', !!lit && lit.has(g.dataset.id));
+        g.classList.toggle('is-selected', g.dataset.id === graphSelected);
+    });
+    graphSvg.querySelectorAll('.g-edge').forEach(l => {
+        l.classList.toggle('is-lit', !!lit && (l.dataset.source === graphSelected || l.dataset.target === graphSelected));
+    });
+}
+
+function selectGraphNode(id) {
+    graphSelected = graphSelected === id ? null : id;
+    highlightGraph();
+    renderGraphSide();
+}
+
+function linked(id, type) {
+    const ids = neighbours(id);
+    ids.delete(id);
+    return graphData.nodes.filter(n => ids.has(n.id) && n.type === type);
+}
+
+function nodeList(title, items, describe = n => n.label) {
+    if (!items.length) return null;
+    return make('div', {}, make('h4', { textContent: title }),
+        make('ul', {}, ...items.map(n => make('li', {}, make('button', { type: 'button', textContent: describe(n), onclick: () => selectGraphNode(n.id) })))));
+}
+
+function taskText(t) {
+    return [`⁨${t.label}⁩`, t.owner && `(⁨${t.owner}⁩)`, t.deadline && `· ${t.deadline}`].filter(Boolean).join(' ');
+}
+
+function renderGraphSide() {
+    const side = document.getElementById('graph-side');
+    const node = graphData.nodes.find(n => n.id === graphSelected);
+    if (!node) {
+        const people = graphData.nodes.filter(n => n.type === 'person').sort((a, b) => b.meetings - a.meetings);
+        const meetings = graphData.nodes.filter(n => n.type === 'meeting').length;
+        const tasks = graphData.nodes.filter(n => n.type === 'task').length;
+        side.replaceChildren(
+            make('p', { className: 'muted', textContent: `${people.length} people · ${meetings} meetings · ${tasks} tasks. Select anyone to see their meetings and tasks.` }),
+            // ⁨…⁩ isolates an Arabic name so the counts after it keep their order.
+            nodeList('People', people, p => `⁨${p.label}⁩ ·${p.meetings} meeting${p.meetings === 1 ? '' : 's'}${p.tasks ? ` · ${p.tasks} task${p.tasks === 1 ? '' : 's'}` : ''}`),
+        );
+        return;
+    }
+    const back = make('button', { type: 'button', className: 'btn btn-quiet', textContent: 'All people', onclick: () => selectGraphNode(node.id) });
+    const parts = [make('div', { className: 'row' }, back)];
+
+    if (node.type === 'person') {
+        parts.push(make('h3', { textContent: node.label }));
+        parts.push(nodeList('Meetings', linked(node.id, 'meeting')));
+        parts.push(nodeList('Tasks', graphData.nodes.filter(n => n.type === 'task' && linked(n.id, 'person').some(p => p.id === node.id)), taskText));
+        if (node.mine) parts.push(...personTools(node));
+    } else if (node.type === 'meeting') {
+        parts.push(make('h3', { textContent: node.label }));
+        parts.push(make('p', { className: 'muted', textContent: new Date(node.date).toLocaleDateString() }));
+        parts.push(make('div', {}, make('button', { type: 'button', className: 'btn', textContent: 'Open report', onclick: () => openReport(node.meetingId, true) })));
+        parts.push(nodeList('People', linked(node.id, 'person')));
+        parts.push(nodeList('Decisions', linked(node.id, 'decision')));
+        parts.push(nodeList('Tasks', linked(node.id, 'task'), taskText));
+    } else {
+        parts.push(make('h4', { textContent: node.type === 'task' ? 'Task' : 'Decision' }));
+        parts.push(make('h3', { textContent: node.label }));
+        if (node.type === 'task') {
+            const who = linked(node.id, 'person');
+            parts.push(make('p', { className: 'muted', textContent: `Owner: ${node.owner || 'not named'}${node.deadline ? ` · Due: ${node.deadline}` : ''}` }));
+            parts.push(nodeList('Assigned to', who));
+        }
+        parts.push(nodeList('From meeting', linked(node.id, 'meeting')));
+    }
+    side.replaceChildren(...parts.filter(Boolean));
+}
+
+function personTools(node) {
+    const name = make('input', { className: 'field', value: node.label, maxLength: 80, ariaLabel: 'Name' });
+    const others = graphData.nodes.filter(n => n.type === 'person' && n.mine && n.id !== node.id);
+    const rename = make('div', {}, make('h4', { textContent: 'Name' }),
+        make('div', { className: 'row' }, name, make('button', { type: 'button', className: 'btn btn-quiet', textContent: 'Save', onclick: () => personAction(`/api/people/${node.personId}`, 'PATCH', { name: name.value }, 'Name saved') })));
+    if (!others.length) return [rename];
+    const pick = make('select', { className: 'field', ariaLabel: 'Same person as' },
+        ...others.map(o => make('option', { value: o.personId, textContent: o.label })));
+    const merge = make('div', {}, make('h4', { textContent: 'Same person as' }),
+        make('div', { className: 'row' }, pick, make('button', { type: 'button', className: 'btn btn-quiet', textContent: 'Merge', onclick: () => {
+            if (!confirm(`Merge ${node.label} into ${pick.selectedOptions[0].textContent}? Their meetings and tasks move over.`)) return;
+            graphSelected = `p${pick.value}`;
+            personAction(`/api/people/${node.personId}/merge`, 'POST', { into: pick.value }, 'Merged');
+        } })),
+        make('p', { className: 'muted', textContent: 'Use this when one person shows up twice, for example with two spellings of their name.' }));
+    return [rename, merge];
+}
+
+async function personAction(url, method, body, done) {
+    try {
+        const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+    } catch (err) { showToast(err.message, true); return; }
+    showToast(done);
+    renderGraph();
+}
+
+if (graphSvg) {
+    // Drag to pan, wheel or pinch to zoom.
+    let drag = null;
+    graphSvg.addEventListener('pointerdown', e => {
+        if (e.target.closest('.g-node')) return;
+        drag = { x: e.clientX, y: e.clientY, view: { ...graphView } };
+        graphSvg.setPointerCapture(e.pointerId);
+        graphSvg.classList.add('is-panning');
+    });
+    graphSvg.addEventListener('pointermove', e => {
+        if (!drag) return;
+        const scale = Math.max(graphView.w / graphSvg.clientWidth, graphView.h / graphSvg.clientHeight);
+        graphView.x = drag.view.x - (e.clientX - drag.x) * scale;
+        graphView.y = drag.view.y - (e.clientY - drag.y) * scale;
+        applyGraphView();
+    });
+    const endDrag = () => { drag = null; graphSvg.classList.remove('is-panning'); };
+    graphSvg.addEventListener('pointerup', endDrag);
+    graphSvg.addEventListener('pointercancel', endDrag);
+    graphSvg.addEventListener('wheel', e => {
+        e.preventDefault();
+        const box = graphSvg.getBoundingClientRect();
+        const k = Math.exp(e.deltaY * 0.0015);
+        const fx = (e.clientX - box.left) / box.width, fy = (e.clientY - box.top) / box.height;
+        graphView.x += graphView.w * fx * (1 - k); graphView.y += graphView.h * fy * (1 - k);
+        graphView.w *= k; graphView.h *= k;
+        applyGraphView();
+    }, { passive: false });
 }
 
 // ---------------------------------------------------------------------------
