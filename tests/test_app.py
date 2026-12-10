@@ -145,7 +145,7 @@ class AnalyzeRouteTests(unittest.TestCase):
     def test_enrolled_voices_are_passed_to_diarization_and_removed(self):
         seen = {}
 
-        def fake_diarize(path, enrollment_paths):
+        def fake_diarize(path, enrollment_paths, voices=None):
             seen.update(enrollment_paths)
             for sample_path in enrollment_paths.values():
                 self.assertTrue(sample_path.exists())

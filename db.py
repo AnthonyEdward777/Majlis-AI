@@ -105,6 +105,34 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit_log (at DESC);
+
+-- Playback: the kept recording (a file name inside recordings/, NULL when not kept)
+-- and each turn's word timings, [[start, end], ...] one pair per word of the aligned text.
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS audio_path TEXT;
+ALTER TABLE transcripts ADD COLUMN IF NOT EXISTS word_times JSONB;
+
+-- Meeting chat: embedded pieces of each meeting, rebuilt when the meeting changes.
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS chat_indexed BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS chat_chunks (
+    id            BIGSERIAL PRIMARY KEY,
+    meeting_id    BIGINT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    transcript_id BIGINT REFERENCES transcripts(id) ON DELETE CASCADE,  -- NULL for summary/decision/action pieces
+    text          TEXT NOT NULL,
+    embedding     REAL[] NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_chunks_meeting ON chat_chunks (meeting_id);
+
+-- Knowledge graph: one person per account across meetings. voice is the person's saved
+-- speaker fingerprint (ReDimNet2, L2-normalised), used to recognise them in later meetings.
+CREATE TABLE IF NOT EXISTS people (
+    id      BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL,
+    voice   REAL[]
+);
+CREATE INDEX IF NOT EXISTS people_user ON people (user_id);
+ALTER TABLE speakers ADD COLUMN IF NOT EXISTS person_id BIGINT REFERENCES people(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS speakers_person ON speakers (person_id);
 """
 
 # Databases created by the earlier prototype (users.is_admin, utterances) are rebuilt once.

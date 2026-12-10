@@ -17,6 +17,8 @@ from werkzeug.utils import secure_filename
 
 import eagle_diar
 import accounts
+import chat
+import graph
 from db import init_db
 from insights import generate_insights
 from alignment import (
@@ -39,9 +41,12 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 init_db()
 app.register_blueprint(accounts.bp)
+app.register_blueprint(chat.bp)
+app.register_blueprint(graph.bp)
 
 UPLOAD_DIR = PROJECT_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+accounts.RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 COHERE_MODEL_ID = "CohereLabs/cohere-transcribe-arabic-07-2026"
 
@@ -226,7 +231,7 @@ def transcribe_audio(audio_path):
 # EAGLE speaker diarization (enrolled voices)
 # --------------------------------------------------
 
-def diarize_audio(audio_path, enrollment_paths):
+def diarize_audio(audio_path, enrollment_paths, voices=None):
     """Return speaker turns with start/end timestamps.
 
     enrollment_paths maps each speaker's name to a short recording of
@@ -245,11 +250,11 @@ def diarize_audio(audio_path, enrollment_paths):
                 f"{MIN_ENROLL_SECONDS:g} seconds."
             )
 
-    return eagle_diar.diarize(
-        load_audio(audio_path),
-        enrollments,
-        eagle_diar.make_embedder(torch.device(DEVICE)),
-    )
+    embed = eagle_diar.make_embedder(torch.device(DEVICE))
+    if voices is not None:
+        # Each speaker's voice fingerprint, to recognise the same person in later meetings.
+        voices.update({name: embed([sample])[0].tolist() for name, sample in enrollments.items()})
+    return eagle_diar.diarize(load_audio(audio_path), enrollments, embed)
 
 
 def read_enrollment_form(form, files):
@@ -350,7 +355,8 @@ def analyze():
         # Step 2: Detect speaker turns with EAGLE
         # ------------------------------------------
 
-        speaker_segments = diarize_audio(filepath, enrollment_paths)
+        voices = {}
+        speaker_segments = diarize_audio(filepath, enrollment_paths, voices)
 
         # ------------------------------------------
         # Step 3: Summary, decisions and action items from the local LLM
@@ -430,10 +436,22 @@ def analyze():
         result["speakers"] = list(enrollment_paths)
 
         # Save for the signed-in user; a database error must not discard the analysis.
+        # The recording is kept for playback only when the user ticked "Keep recording".
+        kept = None
         try:
-            result["meeting_id"] = accounts.save_meeting(g.user["id"], file.filename, result)
+            if request.form.get("keep_audio") == "1":
+                kept = f"{uuid.uuid4().hex}{extension}"
+                filepath.replace(accounts.RECORDINGS_DIR / kept)
+            result["meeting_id"] = accounts.save_meeting(g.user["id"], file.filename, result, kept)
         except Exception:
             app.logger.exception("Saving the meeting failed")
+            if kept:
+                (accounts.RECORDINGS_DIR / kept).unlink(missing_ok=True)
+        if "meeting_id" in result:
+            try:
+                graph.link_meeting(result["meeting_id"], voices)
+            except Exception:  # the graph still links speakers by name when it is opened
+                app.logger.exception("Linking speakers to people failed")
 
         return jsonify(result)
 

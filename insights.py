@@ -1,10 +1,16 @@
 """Local-LLM step: summary, decisions and action items from a transcript (SRS FR 14-16)."""
 
 import json
+import logging
 
 import ollama
 
 MODEL = "qwen2.5:7b-instruct"
+MAX_OUTPUT_TOKENS = 1536
+# Without num_ctx Ollama uses ~4096 tokens and silently cuts longer prompts: a 60 min meeting
+# lost ~86 % of its transcript (tested 2026-12-10). qwen2.5 supports 32768.
+MAX_CONTEXT = 32768
+TOKENS_PER_WORD = 2.5  # measured ~2 for Arabic with qwen2.5; the extra is headroom
 
 # Ollama constrains the model's output to this shape, so long transcripts can't produce broken JSON.
 OUTPUT_SCHEMA = {
@@ -65,12 +71,23 @@ def parse_insights(raw):
     return {"summary": _text(data.get("summary")), "decisions": decisions, "action_items": items}
 
 
+def context_size(prompt):
+    """Smallest context (multiple of 1024, at least 4096) that fits the prompt plus the reply."""
+    needed = int(len(prompt.split()) * TOKENS_PER_WORD) + MAX_OUTPUT_TOKENS
+    if needed > MAX_CONTEXT:
+        # shortcut: meetings over ~2 h still get cut; split the transcript into parts if that matters.
+        logging.getLogger(__name__).warning("Transcript needs ~%d tokens; the model sees at most %d.", needed, MAX_CONTEXT)
+    return min(MAX_CONTEXT, max(4096, -(-needed // 1024) * 1024))
+
+
 def generate_insights(transcript):
+    prompt = PROMPT.format(transcript=transcript)
     response = ollama.chat(
         model=MODEL,
-        messages=[{"role": "user", "content": PROMPT.format(transcript=transcript)}],
+        messages=[{"role": "user", "content": prompt}],
         format=OUTPUT_SCHEMA,
-        options={"num_predict": 1536},
+        # Sized to the transcript rather than always 32k: a full 32k context spills past an 8 GB GPU.
+        options={"num_predict": MAX_OUTPUT_TOKENS, "num_ctx": context_size(prompt)},
         # Unload afterwards: the model holds ~5 GB of RAM that alignment needs next.
         # The cost is a reload on the next meeting.
         keep_alive=0,

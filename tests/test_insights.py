@@ -1,7 +1,31 @@
 import unittest
+from unittest import mock
 
 import _testdb  # noqa: F401  (mocks heavy libraries)
-from insights import parse_insights
+import insights
+from insights import MAX_CONTEXT, context_size, parse_insights
+
+
+class ContextSizeTests(unittest.TestCase):
+    def test_short_prompt_gets_the_minimum(self):
+        self.assertEqual(context_size("كلمة " * 100), 4096)
+
+    def test_hour_long_meeting_fits_whole(self):
+        prompt = "كلمة " * 7400  # ~60 min of Arabic speech
+        ctx = context_size(prompt)
+        self.assertGreaterEqual(ctx, 7400 * 2 + insights.MAX_OUTPUT_TOKENS)
+        self.assertLessEqual(ctx, MAX_CONTEXT)
+        self.assertEqual(ctx % 1024, 0)
+
+    def test_too_long_is_capped_and_logged(self):
+        with self.assertLogs("insights", "WARNING"):
+            self.assertEqual(context_size("كلمة " * 50000), MAX_CONTEXT)
+
+    def test_generate_insights_passes_num_ctx(self):
+        reply = {"message": {"content": '{"summary":"s","decisions":[],"action_items":[]}'}}
+        with mock.patch.object(insights.ollama, "chat", return_value=reply) as chat:
+            insights.generate_insights("كلمة " * 7400)
+        self.assertGreater(chat.call_args.kwargs["options"]["num_ctx"], 4096)
 
 
 class ParseInsightsTests(unittest.TestCase):

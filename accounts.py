@@ -5,8 +5,9 @@ import secrets
 from functools import wraps
 from pathlib import Path
 
-from flask import Blueprint, Response, abort, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Response, abort, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from psycopg import errors
+from psycopg.types.json import Jsonb
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from db import audit, connect
@@ -21,6 +22,8 @@ MIN_PASSWORD = 10
 MAX_FAILED_LOGINS = 5
 LOCK_MINUTES = 15
 PUBLIC_ENDPOINTS = {"accounts.login", "accounts.register", "static"}
+# Recordings kept for playback (gitignored); deleted together with their meeting.
+RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
 
 
 def load_secret_key(project_dir):
@@ -164,16 +167,24 @@ def logout():
 
 # ---------- meetings: owners edit; their Executive can read; Admins see none of the content ----------
 
-def save_meeting(user_id, file_name, result):
-    """Store one finished analysis: meeting, speakers, transcript turns, decisions and action items."""
+def _word_times(line):
+    words = line.get("words") or []
+    return Jsonb([[w["start"], w["end"]] for w in words]) if words else None
+
+
+def save_meeting(user_id, file_name, result, audio_path=None):
+    """Store one finished analysis: meeting, speakers, transcript turns, decisions and action items.
+
+    audio_path is the kept recording's file name inside RECORDINGS_DIR, or None.
+    """
     lines = result.get("speaker_transcript") or result.get("transcript") or []
     ends = [float(l["end"]) for l in lines if l.get("end") is not None]
     with connect() as conn:
         meeting_id = conn.execute(
-            "INSERT INTO meetings (user_id, title, audio_file, summary, duration_sec, alignment_error)"
-            " VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            "INSERT INTO meetings (user_id, title, audio_file, summary, duration_sec, alignment_error, audio_path)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (user_id, Path(file_name).stem[:200] or "Meeting", file_name[:255], result.get("summary", ""),
-             max(ends, default=0), result.get("alignment_error")),
+             max(ends, default=0), result.get("alignment_error"), audio_path),
         ).fetchone()["id"]
         speaker_ids = {}
         for line in lines:
@@ -185,10 +196,10 @@ def save_meeting(user_id, file_name, result):
                 ).fetchone()["id"]
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO transcripts (meeting_id, speaker_id, seq, text, start_time, end_time)"
-                " VALUES (%s, %s, %s, %s, %s, %s)",
+                "INSERT INTO transcripts (meeting_id, speaker_id, seq, text, start_time, end_time, word_times)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 [(meeting_id, speaker_ids[l.get("speaker") or "UNKNOWN"], i, l.get("text") or "",
-                  l.get("start"), l.get("end")) for i, l in enumerate(lines)],
+                  l.get("start"), l.get("end"), _word_times(l)) for i, l in enumerate(lines)],
             )
         _store_insights(conn, meeting_id, result.get("decisions"), result.get("action_items"))
     return meeting_id
@@ -208,13 +219,16 @@ def _store_insights(conn, meeting_id, decisions, action_items):
         )
 
 
+# Who may read a meeting: its owner, or the Executive whose team the owner is in.
+# Every query that returns meeting content (reports, audio, chat search) uses this clause.
+READABLE_WHERE = " WHERE (m.user_id = %(me)s OR (%(exec)s AND u.executive_id = %(me)s))"
 READABLE = (
     "SELECT m.*, u.username AS owner,"
     " (SELECT count(*) FROM speakers s WHERE s.meeting_id = m.id AND s.speaker_label <> 'UNKNOWN') AS speaker_count,"
     " (SELECT coalesce(array_agg(s.speaker_label ORDER BY s.id), '{}') FROM speakers s"
     "  WHERE s.meeting_id = m.id AND s.speaker_label <> 'UNKNOWN') AS speaker_names"
     " FROM meetings m JOIN users u ON u.id = m.user_id"
-    " WHERE (m.user_id = %(me)s OR (%(exec)s AND u.executive_id = %(me)s))"
+    + READABLE_WHERE
 )
 
 
@@ -233,6 +247,7 @@ def _meeting_json(row):
         "speakers": row["speaker_count"],
         "speakerNames": row["speaker_names"],
         "alignmentError": bool(row["alignment_error"]),
+        "hasAudio": bool(row["audio_path"]),
         "owner": row["owner"],
         "mine": row["user_id"] == g.user["id"],
     }
@@ -245,7 +260,7 @@ def _full_meeting(conn, meeting_id):
         return None
     lines = conn.execute(
         'SELECT t.id, t.speaker_id AS "speakerId", s.speaker_label AS speaker,'
-        ' t.start_time AS start, t.end_time AS "end", t.text'
+        ' t.start_time AS start, t.end_time AS "end", t.text, t.word_times AS "wordTimes"'
         " FROM transcripts t JOIN speakers s ON s.id = t.speaker_id"
         " WHERE t.meeting_id = %s ORDER BY t.seq", (meeting_id,)
     ).fetchall()
@@ -272,6 +287,18 @@ def _not_found():
     return jsonify({"error": "Report not found."}), 404
 
 
+def _changed(conn, meeting_id):
+    """The meeting's content changed: its chat search pieces are rebuilt on the next question."""
+    conn.execute("UPDATE meetings SET chat_indexed = FALSE WHERE id = %s", (meeting_id,))
+
+
+def _remove_recordings(rows):
+    """Delete kept recordings of meetings that were just deleted (call after the transaction commits)."""
+    for row in rows:
+        if row["audio_path"]:
+            (RECORDINGS_DIR / Path(row["audio_path"]).name).unlink(missing_ok=True)
+
+
 @bp.route("/api/reports")
 @member_required
 def list_reports():
@@ -293,8 +320,9 @@ def get_report(meeting_id):
 @member_required
 def clear_reports():
     with connect() as conn:
-        conn.execute("DELETE FROM meetings WHERE user_id = %s", (g.user["id"],))
+        gone = conn.execute("DELETE FROM meetings WHERE user_id = %s RETURNING audio_path", (g.user["id"],)).fetchall()
         audit(conn, "history_cleared", actor=g.user)
+    _remove_recordings(gone)
     return jsonify({"ok": True})
 
 
@@ -304,9 +332,23 @@ def delete_report(meeting_id):
     with connect() as conn:
         if not _own_meeting(conn, meeting_id):
             return _not_found()
-        conn.execute("DELETE FROM meetings WHERE id = %s", (meeting_id,))
+        gone = conn.execute("DELETE FROM meetings WHERE id = %s RETURNING audio_path", (meeting_id,)).fetchall()
         audit(conn, "meeting_deleted", f"meeting {meeting_id}", actor=g.user)
+    _remove_recordings(gone)
     return jsonify({"ok": True})
+
+
+@bp.route("/api/reports/<int:meeting_id>/audio")
+@member_required
+def report_audio(meeting_id):
+    """The kept recording, for whoever may read the report (Range requests work, so the player can seek)."""
+    with connect() as conn:
+        row = conn.execute("SELECT m.audio_path FROM meetings m JOIN users u ON u.id = m.user_id"
+                           + READABLE_WHERE + " AND m.id = %(id)s", {**_readable_args(), "id": meeting_id}).fetchone()
+    path = row and row["audio_path"] and RECORDINGS_DIR / Path(row["audio_path"]).name
+    if not path or not path.is_file():
+        return jsonify({"error": "This meeting's recording was not kept."}), 404
+    return send_file(path, conditional=True, max_age=0)
 
 
 def _clean(value, limit):
@@ -345,6 +387,7 @@ def edit_report(meeting_id):
                     "SELECT description, responsible_person, deadline FROM action_items"
                     " WHERE meeting_id = %s ORDER BY id", (meeting_id,)).fetchall()
             _store_insights(conn, meeting_id, decisions, items)
+        _changed(conn, meeting_id)
         audit(conn, "meeting_edited", f"meeting {meeting_id}", actor=g.user)
         return jsonify(_full_meeting(conn, meeting_id))
 
@@ -370,6 +413,7 @@ def edit_segment(meeting_id, segment_id):
                             (body["speakerId"], meeting_id)).fetchone() is None:
                 return jsonify({"error": "That speaker is not in this meeting."}), 400
             conn.execute("UPDATE transcripts SET speaker_id = %s WHERE id = %s", (body["speakerId"], segment_id))
+        _changed(conn, meeting_id)
         audit(conn, "transcript_edited", f"meeting {meeting_id}", actor=g.user)
     return jsonify({"ok": True})
 
@@ -388,6 +432,7 @@ def rename_speaker(meeting_id, speaker_id):
             (label, speaker_id, meeting_id)).fetchone()
         if updated is None:
             return _not_found()
+        _changed(conn, meeting_id)
         audit(conn, "speaker_renamed", f"meeting {meeting_id}", actor=g.user)
     return jsonify({"ok": True})
 
@@ -411,6 +456,7 @@ def regenerate_report(meeting_id):
     with connect() as conn:
         conn.execute("UPDATE meetings SET summary = %s WHERE id = %s", (insights["summary"], meeting_id))
         _store_insights(conn, meeting_id, insights["decisions"], insights["action_items"])
+        _changed(conn, meeting_id)
         audit(conn, "meeting_regenerated", f"meeting {meeting_id}", actor=g.user)
         return jsonify(_full_meeting(conn, meeting_id))
 
@@ -575,8 +621,11 @@ def admin_delete_user(user_id):
     if user_id == g.user["id"]:
         return jsonify({"error": "You can't delete your own account."}), 400
     with connect() as conn:
+        # Their meetings go with them (ON DELETE CASCADE), so collect the recordings first.
+        gone = conn.execute("SELECT audio_path FROM meetings WHERE user_id = %s", (user_id,)).fetchall()
         target = conn.execute("DELETE FROM users WHERE id = %s RETURNING username", (user_id,)).fetchone()
         if target is None:
             return jsonify({"error": "User not found."}), 404
         audit(conn, "user_deleted", target["username"], actor=g.user)
+    _remove_recordings(gone)
     return jsonify({"ok": True})
