@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import _testdb
-from test_accounts import add_user, app, post_json, setup_admin, sign_in, user_id
+from test_accounts import add_user, app, attendee, post_json, setup_admin, sign_in, user_id
 from test_app import wav_bytes
 
 import accounts
@@ -51,7 +51,7 @@ class Team(unittest.TestCase):
             "summary": "Budget review", "decisions": ["Approve the budget"],
             "speaker_transcript": [turn("Ann", "the budget is approved", 0, 2,
                                         [("the", 0, 0.3), ("budget", 0.3, 0.9), ("is", 0.9, 1.1), ("approved", 1.1, 2)])],
-        })
+        }, attendees=[attendee("ann"), attendee("exec")], reviewer_id=user_id("exec"))
         self.bob_meeting = accounts.save_meeting(user_id("bob"), "bob.wav", {
             "summary": "Strategy", "speaker_transcript": [turn("Bob", SECRET, 0, 3)]})
 
@@ -133,7 +133,7 @@ class ChatTests(Team):
             self.assertEqual(r.status_code, 200, name)
             self.assertEqual(SECRET in sent, sees_secret, name)
         r, sent = self.ask_all(sign_in("exec"))
-        self.assertIn("the budget is approved", sent)  # the Executive reads the team's meeting
+        self.assertIn("the budget is approved", sent)  # the executive attended this meeting
 
     def test_answer_citations_map_back_to_lines(self):
         r, _ = self.ask_all(sign_in("ann"))

@@ -5,12 +5,12 @@ How the project maps to `SRS_Presentation.pptx` (Majlis AI, supervisor Dr. Hazem
 ## Roles and permissions (slides 11, 14, 15, 16)
 | SRS | Implementation |
 |---|---|
-| Admin (role 1): create Normal User and Executive accounts, manage accounts and roles, create teams, assign users to Executives | Admin page: create account, role switch, team picker per user, Teams list |
-| Executive (role 2): upload and process, personal history, view team members' history | History & Team page (filter: mine / team) |
+| Admin (role 1): create Normal User and Executive accounts, manage accounts and roles, create teams, assign users to Executives | Admin manages company job titles and reusable voice enrollment alongside accounts and teams |
+| Executive (role 2): upload and process, personal history, view team members' history | Revised: access requires being on the meeting's attendee list |
 | Normal User (role 3): upload and process, personal history | Dashboard, New Analysis, History |
 | Admins do not upload or read meetings | `/analyze` and `/api/reports*` return 403 for Admins; the Admin sidebar has no meeting pages |
 | Team = Executive plus the Normal Users whose `executive_id` points at them | Validated server-side: only an active Executive can lead, only a Normal User can join |
-| An Executive can view, not change, a team member's meeting | Edit, rename, regenerate and delete are owner-only |
+| An Executive can view, not change, a team member's meeting | Revised: the selected attending executive edits and publishes decisions and action items. The upload owner can still correct transcript text and recording details. |
 
 ## Functional requirements
 | FR | Status |
@@ -19,8 +19,8 @@ How the project maps to `SRS_Presentation.pptx` (Majlis AI, supervisor Dr. Hazem
 | 5-6 Team management | Done |
 | 7-10 Upload, validate, preprocess | Done: unreadable or empty files are rejected with a 400; audio is converted to mono 16 kHz before the models |
 | 11-13 Transcription with speakers and timestamps | Done (Cohere ASR, EAGLE-Diar speaker diarization with enrolled voice samples, word alignment). See the language note below |
-| 14-16 Summary, decisions, action items | Done: local Qwen via Ollama, schema-constrained JSON; shown on the report page |
-| 17-19 Separate histories, Executive sees team | Done |
+| 14-16 Summary, decisions, action items | Local Qwen drafts the insights. The selected executive reviews and publishes decisions and action items. |
+| 17-19 Separate histories, Executive sees team | Revised: meeting access follows recorded attendance, independent of team membership. |
 | 20 Download reports | PDF (browser print), DOCX, JSON |
 | 21-22 Edit transcript text and speaker names | Done (owner only) |
 | 23 Delete meetings | Done (single and clear-all) |

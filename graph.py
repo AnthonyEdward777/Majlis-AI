@@ -91,9 +91,10 @@ def get_graph():
         # Meetings saved before the graph existed get their speakers linked by name.
         _link_speakers(conn, readable, args, {})
         meetings = conn.execute(
-            "SELECT m.id, m.title, m.upload_date, m.user_id FROM meetings m JOIN users u ON u.id = m.user_id"
+            "SELECT m.id, m.title, m.upload_date, m.user_id, m.insights_published_at FROM meetings m JOIN users u ON u.id = m.user_id"
             + READABLE_WHERE + " ORDER BY m.upload_date", args).fetchall()
         ids = [m["id"] for m in meetings]
+        published_ids = [m["id"] for m in meetings if m["insights_published_at"] is not None]
         owners = list({m["user_id"] for m in meetings})
         attended = conn.execute(
             "SELECT DISTINCT s.meeting_id, s.person_id FROM speakers s"
@@ -102,9 +103,9 @@ def get_graph():
         people = conn.execute("SELECT id, user_id, name FROM people WHERE user_id = ANY(%s) ORDER BY id",
                               (owners,)).fetchall()
         decisions = conn.execute("SELECT id, meeting_id, description FROM decisions WHERE meeting_id = ANY(%s)"
-                                 " ORDER BY id", (ids,)).fetchall()
+                                 " ORDER BY id", (published_ids,)).fetchall()
         tasks = conn.execute("SELECT id, meeting_id, description, responsible_person, deadline FROM action_items"
-                             " WHERE meeting_id = ANY(%s) ORDER BY id", (ids,)).fetchall()
+                             " WHERE meeting_id = ANY(%s) ORDER BY id", (published_ids,)).fetchall()
 
     owner_of_meeting = {m["id"]: m["user_id"] for m in meetings}
     by_id = {p["id"]: p for p in people}

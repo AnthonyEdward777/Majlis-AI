@@ -161,11 +161,16 @@ def diarize(audio, enrollments, embed):
     Returns [{"start", "end", "speaker"}] sorted by time.
     """
 
+    return diarize_vectors(audio, {name: embed([sample])[0] for name, sample in enrollments.items()}, embed)
+
+
+def diarize_vectors(audio, enrollments, embed):
+    """Label turns using saved or freshly computed speaker embeddings."""
     names = list(enrollments)
     if not names:
         raise ValueError("EAGLE needs at least one enrolled speaker.")
 
-    enroll = np.concatenate([embed([enrollments[name]]) for name in names])
+    enroll = np.asarray(list(enrollments.values()), dtype=np.float32)
 
     segs = []
     for s, e in energy_regions(audio):

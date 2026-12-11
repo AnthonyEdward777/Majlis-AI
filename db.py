@@ -133,6 +133,45 @@ CREATE TABLE IF NOT EXISTS people (
 CREATE INDEX IF NOT EXISTS people_user ON people (user_id);
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS person_id BIGINT REFERENCES people(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS speakers_person ON speakers (person_id);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS company_title TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_embedding REAL[];
+ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_model TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_enrolled_at TIMESTAMPTZ;
+
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS reviewer_id BIGINT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS insights_draft JSONB;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS insights_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS insights_published_revision INTEGER;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS insights_published_at TIMESTAMPTZ;
+ALTER TABLE meetings ADD COLUMN IF NOT EXISTS insights_published_by TEXT;
+ALTER TABLE action_items ADD COLUMN IF NOT EXISTS review_reference JSONB;
+CREATE TABLE IF NOT EXISTS meeting_attendees (
+    meeting_id BIGINT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    username TEXT NOT NULL,
+    company_title TEXT NOT NULL,
+    PRIMARY KEY (meeting_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS meeting_attendees_user ON meeting_attendees (user_id, meeting_id);
+CREATE TABLE IF NOT EXISTS meeting_insight_edits (
+    meeting_id BIGINT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    edited_by TEXT NOT NULL,
+    edited_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    before_edit JSONB NOT NULL,
+    after_edit JSONB NOT NULL,
+    PRIMARY KEY (meeting_id, revision)
+);
+
+-- Preserve earlier generated lists as drafts and invalidate chat passages that included them.
+UPDATE meetings m SET insights_draft = jsonb_build_object(
+    'decisions', COALESCE((SELECT jsonb_agg(d.description ORDER BY d.id) FROM decisions d
+                          WHERE d.meeting_id = m.id), '[]'::jsonb),
+    'actionItems', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+        'description', a.description, 'responsiblePerson', a.responsible_person, 'deadline', a.deadline
+    ) ORDER BY a.id) FROM action_items a WHERE a.meeting_id = m.id), '[]'::jsonb)
+), chat_indexed = FALSE WHERE m.insights_draft IS NULL;
 """
 
 # Databases created by the earlier prototype (users.is_admin, utterances) are rebuilt once.

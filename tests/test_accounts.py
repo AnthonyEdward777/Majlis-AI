@@ -29,6 +29,10 @@ def user_id(name):
         return conn.execute("SELECT id FROM users WHERE username = %s", (name,)).fetchone()["id"]
 
 
+def attendee(name, company_title=""):
+    return {"id": user_id(name), "username": name, "company_title": company_title}
+
+
 LINES = [{"speaker": "SPEAKER_00", "start": 0, "end": 3, "text": "hi"}]
 
 
@@ -175,18 +179,22 @@ class TeamAndRoleTests(unittest.TestCase):
         add_user(self.admin, "ann", executiveId=user_id("boss1"))
         add_user(self.admin, "ben", executiveId=user_id("boss2"))
         import accounts
-        self.mid = accounts.save_meeting(user_id("ann"), "ann.wav", {"speaker_transcript": LINES})
+        self.mid = accounts.save_meeting(user_id("ann"), "ann.wav", {
+            "speaker_transcript": LINES, "decisions": ["Draft decision"],
+        }, attendees=[attendee("ann"), attendee("boss1", "CMO")], reviewer_id=user_id("boss1"))
+        self.private = accounts.save_meeting(user_id("ann"), "private.wav", {"speaker_transcript": LINES})
 
     def test_only_valid_teams_are_accepted(self):
         self.assertEqual(add_user(self.admin, "x1", roleId=3, executiveId=user_id("ann")).status_code, 400)  # leader not an executive
         self.assertEqual(add_user(self.admin, "x2", roleId=2, executiveId=user_id("boss1")).status_code, 400)  # executives have no leader
         self.assertEqual(add_user(self.admin, "x3", roleId=1).status_code, 400)  # no new admins via the API
 
-    def test_executive_reads_own_team_only_and_cannot_edit(self):
+    def test_executive_reads_attended_meetings_only(self):
         boss1, boss2 = sign_in("boss1"), sign_in("boss2")
         self.assertEqual([m["owner"] for m in boss1.get("/api/reports").get_json()], ["ann"])
         self.assertEqual(boss2.get("/api/reports").get_json(), [])
         self.assertEqual(boss1.get(f"/api/reports/{self.mid}").status_code, 200)
+        self.assertEqual(boss1.get(f"/api/reports/{self.private}").status_code, 404)
         self.assertEqual(boss2.get(f"/api/reports/{self.mid}").status_code, 404)
         self.assertEqual(post_json(boss1, "PATCH", f"/api/reports/{self.mid}", {"title": "x"}).status_code, 404)
         self.assertEqual(post_json(boss1, "DELETE", f"/api/reports/{self.mid}").status_code, 404)
@@ -198,11 +206,10 @@ class TeamAndRoleTests(unittest.TestCase):
         seg, spk = full["lines"][0]["id"], full["lines"][0]["speakerId"]
         self.assertEqual(post_json(ann, "PATCH", f"/api/reports/{self.mid}/segments/{seg}", {"text": "fixed"}).status_code, 200)
         self.assertEqual(post_json(ann, "PATCH", f"/api/reports/{self.mid}/speakers/{spk}", {"label": "Ann"}).status_code, 200)
-        post_json(ann, "PATCH", f"/api/reports/{self.mid}", {"title": "Kickoff", "decisions": ["Ship it"],
-                  "actionItems": [{"description": "Write docs", "responsiblePerson": "Ann", "deadline": "Friday"}]})
+        self.assertEqual(post_json(ann, "PATCH", f"/api/reports/{self.mid}", {"title": "Kickoff"}).status_code, 200)
         full = ann.get(f"/api/reports/{self.mid}").get_json()
         self.assertEqual((full["title"], full["lines"][0]["text"], full["lines"][0]["speaker"]), ("Kickoff", "fixed", "Ann"))
-        self.assertEqual((full["decisions"], full["actionItems"][0]["deadline"]), (["Ship it"], "Friday"))
+        self.assertEqual((full["decisions"], full["actionItems"]), ([], []))
         self.assertEqual(ann.get(f"/api/reports/{self.mid}/export?format=json").status_code, 200)
         self.assertEqual(ann.get(f"/api/reports/{self.mid}/export?format=docx").data[:2], b"PK")
         self.assertEqual(post_json(ann, "DELETE", f"/api/reports/{self.mid}").status_code, 200)
@@ -216,12 +223,92 @@ class TeamAndRoleTests(unittest.TestCase):
 
     def test_regenerate_uses_saved_transcript(self):
         from unittest.mock import patch
-        ann = sign_in("ann")
+        boss = sign_in("boss1")
         fake = {"summary": "new", "decisions": ["d"], "action_items": [{"description": "a", "responsible_person": "", "deadline": ""}]}
         with patch("accounts.generate_insights", return_value=fake) as gen:
-            full = post_json(ann, "POST", f"/api/reports/{self.mid}/regenerate").get_json()
+            full = post_json(boss, "POST", f"/api/reports/{self.mid}/regenerate").get_json()
         self.assertIn("SPEAKER_00: hi", gen.call_args.args[0])
         self.assertEqual((full["summary"], full["decisions"]), ("new", ["d"]))
+
+    def test_executive_edits_and_publishes_without_exposing_later_drafts(self):
+        normal, executive, outsider = sign_in("ann"), sign_in("boss1"), sign_in("boss2")
+        url = f"/api/reports/{self.mid}"
+        self.assertEqual(executive.get(url).get_json()["decisions"], ["Draft decision"])
+        self.assertEqual(normal.get(url).get_json()["decisions"], [])
+        body = {"revision": 0, "decisions": ["Ship it"], "actionItems": [
+            {"description": "Write docs", "responsiblePerson": "Ann", "deadline": "Saturday"},
+        ]}
+        self.assertEqual(normal.patch(url, json=body).status_code, 403)
+        self.assertEqual(normal.patch(url + "/insights", json=body).status_code, 403)
+        self.assertEqual(normal.post(url + "/regenerate").status_code, 403)
+        self.assertEqual(outsider.post(url + "/insights", json={"revision": 0}).status_code, 404)
+        draft = executive.patch(url + "/insights", json=body).get_json()
+        self.assertEqual(draft["insightEdits"][0]["by"], "boss1")
+        self.assertTrue(draft["insightEdits"][0]["at"])
+        self.assertEqual(draft["insightEdits"][0]["before"]["decisions"], ["Draft decision"])
+        self.assertEqual(draft["insightEdits"][0]["after"]["decisions"], ["Ship it"])
+        self.assertEqual(normal.get(url).get_json()["insightEdits"], [])
+        self.assertEqual(executive.post(url + "/insights", json={"revision": 0}).status_code, 409)
+        self.assertEqual(executive.post(url + "/insights", json={"revision": 1}).status_code, 200)
+        published = normal.get(url).get_json()
+        self.assertEqual(published["decisions"], ["Ship it"])
+        self.assertEqual(published["actionItems"][0]["deadline"], "Saturday")
+        self.assertEqual(published["insightsPublishedBy"], "boss1")
+        self.assertEqual(published["attendees"][1]["companyTitle"], "CMO")
+        body["revision"] = 1
+        body["decisions"] = ["Keep as draft"]
+        self.assertEqual(executive.patch(url + "/insights", json=body).status_code, 200)
+        export = normal.get(url + "/export").get_json()
+        self.assertEqual(export["decisions"], ["Ship it"])
+        self.assertEqual(len(export["insightEdits"]), 1)
+
+    def test_review_links_exact_original_deadline_after_publication(self):
+        import accounts
+        normal, executive = sign_in("ann"), sign_in("boss1")
+        lines = [{"speaker": "boss1", "text": "Plan 📅: Send the draft on Friday.", "start": 0, "end": 3}]
+        mid = accounts.save_meeting(user_id("ann"), "deadline.wav", {
+            "speaker_transcript": lines, "action_items": [{"description": "Send the draft", "deadline": "Friday"}],
+        }, attendees=[attendee("ann"), attendee("boss1")], reviewer_id=user_id("boss1"))
+        url = f"/api/reports/{mid}"
+        draft = executive.patch(url + "/insights", json={"revision": 0, "decisions": [], "actionItems": [
+            {"draftIndex": 0, "description": "Send the draft", "deadline": "Saturday"},
+        ]}).get_json()
+        line = draft["lines"][0]
+        reference = draft["actionItems"][0]["reviewReference"]
+        self.assertEqual(reference["by"], "boss1")
+        self.assertEqual(reference["source"], {
+            "lineId": line["id"], "quote": "Friday", "start": len("Plan 📅: Send the draft on ".encode("utf-16-le")) // 2,
+        })
+        self.assertEqual(normal.get(url).get_json()["actionItems"], [])
+        self.assertEqual(executive.post(url + "/insights", json={"revision": 1}).status_code, 200)
+        published = normal.get(url).get_json()
+        self.assertEqual(published["actionItems"][0]["deadline"], "Saturday")
+        self.assertEqual(published["actionItems"][0]["reviewReference"], reference)
+        self.assertEqual(published["lines"][0]["text"], lines[0]["text"])
+        normal.patch(f"{url}/segments/{line['id']}", json={"text": "Send the draft as discussed."})
+        self.assertIsNone(normal.get(url).get_json()["actionItems"][0]["reviewReference"]["source"])
+
+    def test_reviewer_can_choose_an_exact_excerpt_when_deadline_is_ambiguous(self):
+        import accounts
+        executive = sign_in("boss1")
+        mid = accounts.save_meeting(user_id("ann"), "two-fridays.wav", {
+            "speaker_transcript": [
+                {"speaker": "boss1", "text": "Send the draft on Friday."},
+                {"speaker": "ann", "text": "Friday also works for the call."},
+            ],
+            "action_items": [{"description": "Send the draft", "deadline": "Friday"}],
+        }, attendees=[attendee("boss1")], reviewer_id=user_id("boss1"))
+        url = f"/api/reports/{mid}"
+        item = {"draftIndex": 0, "description": "Send the draft", "deadline": "Saturday"}
+        draft = executive.patch(url + "/insights", json={"revision": 0, "decisions": [], "actionItems": [item]}).get_json()
+        self.assertIsNone(draft["actionItems"][0]["reviewReference"]["source"])
+        first_line = draft["lines"][0]["id"]
+        item["source"] = {"lineId": first_line, "quote": "Sunday"}
+        body = {"revision": 1, "decisions": [], "actionItems": [item]}
+        self.assertEqual(executive.patch(url + "/insights", json=body).status_code, 400)
+        item["source"]["quote"] = "on Friday"
+        updated = executive.patch(url + "/insights", json=body).get_json()
+        self.assertEqual(updated["actionItems"][0]["reviewReference"]["source"]["quote"], "on Friday")
 
 
 if __name__ == "__main__":

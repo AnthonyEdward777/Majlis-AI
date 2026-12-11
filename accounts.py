@@ -1,6 +1,7 @@
 """Login, first-run setup, role-based access (Admin / Executive / Normal User), teams, and the reports API."""
 
 import os
+import re
 import secrets
 from functools import wraps
 from pathlib import Path
@@ -172,7 +173,18 @@ def _word_times(line):
     return Jsonb([[w["start"], w["end"]] for w in words]) if words else None
 
 
-def save_meeting(user_id, file_name, result, audio_path=None):
+def _draft_insights(result):
+    return {
+        "decisions": result.get("decisions") or [],
+        "actionItems": [
+            {"description": item["description"], "responsiblePerson": item.get("responsible_person", ""),
+             "deadline": item.get("deadline", "")}
+            for item in result.get("action_items") or []
+        ],
+    }
+
+
+def save_meeting(user_id, file_name, result, audio_path=None, attendees=None, reviewer_id=None):
     """Store one finished analysis: meeting, speakers, transcript turns, decisions and action items.
 
     audio_path is the kept recording's file name inside RECORDINGS_DIR, or None.
@@ -181,10 +193,12 @@ def save_meeting(user_id, file_name, result, audio_path=None):
     ends = [float(l["end"]) for l in lines if l.get("end") is not None]
     with connect() as conn:
         meeting_id = conn.execute(
-            "INSERT INTO meetings (user_id, title, audio_file, summary, duration_sec, alignment_error, audio_path)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            "INSERT INTO meetings (user_id, title, audio_file, summary, duration_sec, alignment_error, audio_path,"
+            " reviewer_id, insights_draft)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (user_id, Path(file_name).stem[:200] or "Meeting", file_name[:255], result.get("summary", ""),
-             max(ends, default=0), result.get("alignment_error"), audio_path),
+             max(ends, default=0), result.get("alignment_error"), audio_path,
+             reviewer_id, Jsonb(_draft_insights(result))),
         ).fetchone()["id"]
         speaker_ids = {}
         for line in lines:
@@ -196,12 +210,15 @@ def save_meeting(user_id, file_name, result, audio_path=None):
                 ).fetchone()["id"]
         with conn.cursor() as cur:
             cur.executemany(
+                "INSERT INTO meeting_attendees (meeting_id, user_id, username, company_title) VALUES (%s, %s, %s, %s)",
+                [(meeting_id, a["id"], a["username"], a["company_title"]) for a in attendees or []],
+            )
+            cur.executemany(
                 "INSERT INTO transcripts (meeting_id, speaker_id, seq, text, start_time, end_time, word_times)"
                 " VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 [(meeting_id, speaker_ids[l.get("speaker") or "UNKNOWN"], i, l.get("text") or "",
                   l.get("start"), l.get("end"), _word_times(l)) for i, l in enumerate(lines)],
             )
-        _store_insights(conn, meeting_id, result.get("decisions"), result.get("action_items"))
     return meeting_id
 
 
@@ -212,16 +229,19 @@ def _store_insights(conn, meeting_id, decisions, action_items):
         cur.executemany("INSERT INTO decisions (meeting_id, description) VALUES (%s, %s)",
                         [(meeting_id, d) for d in decisions or []])
         cur.executemany(
-            "INSERT INTO action_items (meeting_id, description, responsible_person, deadline)"
-            " VALUES (%s, %s, %s, %s)",
-            [(meeting_id, i["description"], i.get("responsible_person", ""), i.get("deadline", ""))
+            "INSERT INTO action_items (meeting_id, description, responsible_person, deadline, review_reference)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [(meeting_id, i["description"], i.get("responsiblePerson", ""), i.get("deadline", ""),
+              Jsonb(i["reviewReference"]) if i.get("reviewReference") else None)
              for i in action_items or []],
         )
 
 
-# Who may read a meeting: its owner, or the Executive whose team the owner is in.
-# Every query that returns meeting content (reports, audio, chat search) uses this clause.
-READABLE_WHERE = " WHERE (m.user_id = %(me)s OR (%(exec)s AND u.executive_id = %(me)s))"
+# An executive's upload with a new roster requires their attendance, too.
+READABLE_WHERE = (
+    " WHERE (EXISTS (SELECT 1 FROM meeting_attendees ma WHERE ma.meeting_id = m.id AND ma.user_id = %(me)s)"
+    " OR (m.user_id = %(me)s AND NOT %(exec)s))"
+)
 READABLE = (
     "SELECT m.*, u.username AS owner,"
     " (SELECT count(*) FROM speakers s WHERE s.meeting_id = m.id AND s.speaker_label <> 'UNKNOWN') AS speaker_count,"
@@ -236,7 +256,12 @@ def _readable_args():
     return {"me": g.user["id"], "exec": g.user["role_id"] == EXECUTIVE}
 
 
+def _can_review(row):
+    return g.user["role_id"] == EXECUTIVE and row["reviewer_id"] == g.user["id"]
+
+
 def _meeting_json(row):
+    can_review = _can_review(row)
     return {
         "id": str(row["id"]),
         "title": row["title"],
@@ -250,6 +275,9 @@ def _meeting_json(row):
         "hasAudio": bool(row["audio_path"]),
         "owner": row["owner"],
         "mine": row["user_id"] == g.user["id"],
+        "canReview": can_review,
+        "insightsPublished": row["insights_published_at"] is not None,
+        "hasUnpublishedInsights": can_review and row["insights_published_revision"] != row["insights_revision"],
     }
 
 
@@ -267,19 +295,43 @@ def _full_meeting(conn, meeting_id):
     speakers = conn.execute(
         "SELECT id, speaker_label AS label FROM speakers WHERE meeting_id = %s ORDER BY id", (meeting_id,)
     ).fetchall()
-    decisions = [d["description"] for d in conn.execute(
-        "SELECT description FROM decisions WHERE meeting_id = %s ORDER BY id", (meeting_id,)).fetchall()]
-    items = conn.execute(
-        'SELECT description, responsible_person AS "responsiblePerson", deadline'
-        " FROM action_items WHERE meeting_id = %s ORDER BY id", (meeting_id,)
+    can_review = _can_review(row)
+    published_revision = row["insights_published_revision"]
+    visible = {"decisions": [], "actionItems": []}
+    if can_review:
+        visible = row["insights_draft"] or visible
+    elif published_revision is not None:
+        visible["decisions"] = [d["description"] for d in conn.execute(
+            "SELECT description FROM decisions WHERE meeting_id = %s ORDER BY id", (meeting_id,))]
+        visible["actionItems"] = conn.execute(
+            'SELECT description, responsible_person AS "responsiblePerson", deadline, review_reference AS "reviewReference"'
+            " FROM action_items WHERE meeting_id = %s ORDER BY id", (meeting_id,),
+        ).fetchall()
+    edits = conn.execute(
+        "SELECT edited_by, edited_at, before_edit, after_edit FROM meeting_insight_edits"
+        " WHERE meeting_id = %s AND revision <= %s ORDER BY revision DESC",
+        (meeting_id, row["insights_revision"] if can_review else published_revision),
     ).fetchall()
-    return {**_meeting_json(row), "lines": lines, "speakerList": speakers, "decisions": decisions, "actionItems": items}
+    visible = {**visible, "actionItems": [with_review_source(item, edits, lines) for item in visible["actionItems"]]}
+    attendees = conn.execute(
+        'SELECT username, company_title AS "companyTitle" FROM meeting_attendees WHERE meeting_id = %s ORDER BY username',
+        (meeting_id,),
+    ).fetchall()
+    return {
+        **_meeting_json(row), **visible, "lines": lines, "speakerList": speakers, "attendees": attendees,
+        "insightsRevision": row["insights_revision"] if can_review else published_revision,
+        "insightsPublishedAt": _iso(row["insights_published_at"]),
+        "insightsPublishedBy": row["insights_published_by"],
+        "insightEdits": [{"by": e["edited_by"], "at": _iso(e["edited_at"]),
+                          "before": e["before_edit"], "after": e["after_edit"]} for e in edits],
+    }
 
 
 def _own_meeting(conn, meeting_id):
-    """Only the owner may change or delete a meeting (an Executive's access to a team member's is read-only)."""
+    """Only an owner with access may change recording metadata."""
     return conn.execute(
-        "SELECT id FROM meetings WHERE id = %s AND user_id = %s", (meeting_id, g.user["id"])
+        "SELECT m.id FROM meetings m" + READABLE_WHERE + " AND m.id = %(id)s AND m.user_id = %(me)s",
+        {**_readable_args(), "id": meeting_id},
     ).fetchone()
 
 
@@ -320,7 +372,8 @@ def get_report(meeting_id):
 @member_required
 def clear_reports():
     with connect() as conn:
-        gone = conn.execute("DELETE FROM meetings WHERE user_id = %s RETURNING audio_path", (g.user["id"],)).fetchall()
+        gone = conn.execute("DELETE FROM meetings m" + READABLE_WHERE
+                            + " AND m.user_id = %(me)s RETURNING m.audio_path", _readable_args()).fetchall()
         audit(conn, "history_cleared", actor=g.user)
     _remove_recordings(gone)
     return jsonify({"ok": True})
@@ -358,8 +411,10 @@ def _clean(value, limit):
 @bp.route("/api/reports/<int:meeting_id>", methods=["PATCH"])
 @member_required
 def edit_report(meeting_id):
-    """Correct the title, summary, decisions or action items."""
+    """Correct the report's title or summary."""
     body = request.get_json(silent=True) or {}
+    if "decisions" in body or "actionItems" in body:
+        return jsonify({"error": "Use executive review to edit decisions and action items."}), 403
     with connect() as conn:
         if not _own_meeting(conn, meeting_id):
             return _not_found()
@@ -370,23 +425,6 @@ def edit_report(meeting_id):
             conn.execute("UPDATE meetings SET title = %s WHERE id = %s", (title, meeting_id))
         if "summary" in body:
             conn.execute("UPDATE meetings SET summary = %s WHERE id = %s", (_clean(body["summary"], 20000), meeting_id))
-        if "decisions" in body or "actionItems" in body:
-            # Only replace the list the request actually sent; keep the other as stored.
-            if "decisions" in body:
-                decisions = [_clean(d, 2000) for d in body["decisions"] if _clean(d, 2000)]
-            else:
-                decisions = [d["description"] for d in conn.execute(
-                    "SELECT description FROM decisions WHERE meeting_id = %s ORDER BY id", (meeting_id,))]
-            if "actionItems" in body:
-                items = [{"description": _clean(i.get("description"), 2000),
-                          "responsible_person": _clean(i.get("responsiblePerson"), 200),
-                          "deadline": _clean(i.get("deadline"), 200)}
-                         for i in body["actionItems"] if isinstance(i, dict) and _clean(i.get("description"), 2000)]
-            else:
-                items = conn.execute(
-                    "SELECT description, responsible_person, deadline FROM action_items"
-                    " WHERE meeting_id = %s ORDER BY id", (meeting_id,)).fetchall()
-            _store_insights(conn, meeting_id, decisions, items)
         _changed(conn, meeting_id)
         audit(conn, "meeting_edited", f"meeting {meeting_id}", actor=g.user)
         return jsonify(_full_meeting(conn, meeting_id))
@@ -437,13 +475,169 @@ def rename_speaker(meeting_id, speaker_id):
     return jsonify({"ok": True})
 
 
+def _review_meeting(conn, meeting_id, *, lock=False):
+    return conn.execute(
+        "SELECT m.* FROM meetings m" + READABLE_WHERE + " AND m.id = %(id)s"
+        + (" FOR UPDATE OF m" if lock else ""), {**_readable_args(), "id": meeting_id},
+    ).fetchone()
+
+
+def _review_error(row):
+    if row is None:
+        return _not_found()
+    if not _can_review(row):
+        return jsonify({"error": "Only this meeting's executive reviewer can make that change."}), 403
+    return None
+
+
+def _stale_review():
+    return jsonify({"error": "This draft changed. Reopen the report before saving or publishing."}), 409
+
+
+def _action_values(item):
+    return {key: item[key] for key in ("description", "responsiblePerson", "deadline")}
+
+
+def _source_match(lines, quote, line_id=None):
+    """Return an exact, unique whole-word excerpt. Save the original spelling and case."""
+    if not quote or len(quote) > 240:
+        return None
+    pattern = re.compile(r"(?<!\w)" + re.escape(quote) + r"(?!\w)", re.IGNORECASE)
+    found = None
+    for line in lines:
+        if line_id is not None and line_id != line["id"]:
+            continue
+        for match in pattern.finditer(line["text"]):
+            if found is not None:
+                return None
+            # The browser indexes JavaScript strings in UTF-16 code units.
+            start = len(line["text"][:match.start()].encode("utf-16-le")) // 2
+            found = {"lineId": line["id"], "quote": match.group(), "start": start}
+    return found
+
+
+def _revised_source(old, item, lines):
+    for key in ("deadline", "responsiblePerson", "description"):
+        if old[key] != item[key] and (source := _source_match(lines, old[key])):
+            return source
+    return None
+
+
+def _unique_action(items, description):
+    matches = [item for item in items if item["description"] == description]
+    return matches[0] if len(matches) == 1 else None
+
+
+def with_review_source(item, edits, lines):
+    """Resolve saved excerpts against the current transcript, including older published reviews."""
+    values = _action_values(item)
+    reference = item.get("reviewReference")
+    if reference is None:
+        for edit in edits:
+            revised = _unique_action(edit["after_edit"]["actionItems"], item["description"])
+            previous = _unique_action(edit["before_edit"]["actionItems"], item["description"])
+            if revised and _action_values(revised) == values and (not previous or _action_values(previous) != values):
+                reference = {"by": edit["edited_by"], "at": _iso(edit["edited_at"]),
+                             "source": _revised_source(previous, values, lines) if previous else None}
+                break
+    if reference:
+        source = reference.get("source")
+        return {**values, "reviewReference": {
+            **reference, "source": _source_match(lines, source["quote"], source["lineId"]) if source else None,
+        }}
+    return values
+
+
+def _reviewed_action(raw, previous, lines, reviewer, edited_at):
+    item = {"description": _clean(raw["description"], 2000),
+            "responsiblePerson": _clean(raw.get("responsiblePerson"), 200),
+            "deadline": _clean(raw.get("deadline"), 200)}
+    if "source" in raw:
+        selected = raw["source"]
+        if not isinstance(selected, dict) or type(selected.get("lineId")) is not int:
+            raise ValueError("Choose a transcript passage and enter its exact words.")
+        quote = _clean(selected.get("quote"), 240)
+        source = _source_match(lines, quote, selected["lineId"])
+        if source is None:
+            raise ValueError("Enter exact words that occur once in the selected transcript passage.")
+    elif previous and _action_values(previous) == item:
+        return previous
+    else:
+        source = _revised_source(previous, item, lines) if previous else None
+    if previous and (existing_reference := previous.get("reviewReference")):
+        old_source = existing_reference.get("source")
+        if _action_values(previous) == item and old_source == source:
+            return previous
+        if source is None and old_source:
+            source = _source_match(lines, old_source["quote"], old_source["lineId"])
+    return {**item, "reviewReference": {"by": reviewer, "at": edited_at, "source": source}}
+
+
+@bp.route("/api/reports/<int:meeting_id>/insights", methods=["PATCH", "POST"])
+@member_required
+def review_insights(meeting_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or type(body.get("revision")) is not int:
+        return jsonify({"error": "The current draft revision is required."}), 400
+    with connect() as conn:
+        row = _review_meeting(conn, meeting_id, lock=True)
+        if error := _review_error(row):
+            return error
+        revision = row["insights_revision"]
+        if revision != body["revision"]:
+            return _stale_review()
+        draft = row["insights_draft"] or {"decisions": [], "actionItems": []}
+        if request.method == "PATCH":
+            decisions, items = body.get("decisions"), body.get("actionItems")
+            if (not isinstance(decisions, list) or not isinstance(items, list)
+                    or len(decisions) > 100 or len(items) > 100
+                    or any(not _clean(d, 2000) for d in decisions)
+                    or any(not isinstance(i, dict) or not _clean(i.get("description"), 2000) for i in items)):
+                return jsonify({"error": "Enter up to 100 decisions and action items with descriptions."}), 400
+            lines = conn.execute("SELECT id, text FROM transcripts WHERE meeting_id = %s", (meeting_id,)).fetchall()
+            edited_at = _iso(conn.execute("SELECT now() AS at").fetchone()["at"])
+            existing = draft["actionItems"]
+            reviewed = []
+            try:
+                for item in items:
+                    index = item.get("draftIndex")
+                    previous = (existing[index] if type(index) is int and 0 <= index < len(existing)
+                                else _unique_action(existing, _clean(item["description"], 2000)))
+                    reviewed.append(_reviewed_action(item, previous, lines, g.user["username"], edited_at))
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
+            updated = {"decisions": [_clean(d, 2000) for d in decisions], "actionItems": reviewed}
+            if updated != draft:
+                conn.execute(
+                    "UPDATE meetings SET insights_draft = %s, insights_revision = %s WHERE id = %s",
+                    (Jsonb(updated), revision + 1, meeting_id),
+                )
+                conn.execute(
+                    "INSERT INTO meeting_insight_edits (meeting_id, revision, edited_by, before_edit, after_edit)"
+                    " VALUES (%s, %s, %s, %s, %s)",
+                    (meeting_id, revision + 1, g.user["username"], Jsonb(draft), Jsonb(updated)),
+                )
+                audit(conn, "meeting_insights_edited", f"meeting {meeting_id}", actor=g.user)
+        elif row["insights_published_revision"] != revision:
+            _store_insights(conn, meeting_id, draft["decisions"], draft["actionItems"])
+            conn.execute(
+                "UPDATE meetings SET insights_published_at = now(), insights_published_by = %s,"
+                " insights_published_revision = %s WHERE id = %s",
+                (g.user["username"], revision, meeting_id),
+            )
+            _changed(conn, meeting_id)
+            audit(conn, "meeting_insights_published", f"meeting {meeting_id}", actor=g.user)
+        return jsonify(_full_meeting(conn, meeting_id))
+
+
 @bp.route("/api/reports/<int:meeting_id>/regenerate", methods=["POST"])
 @member_required
 def regenerate_report(meeting_id):
-    """Re-run the local LLM over the saved (possibly corrected) transcript."""
+    """Regenerate the summary and AI draft. The published lists remain available until republished."""
     with connect() as conn:
-        if not _own_meeting(conn, meeting_id):
-            return _not_found()
+        row = _review_meeting(conn, meeting_id)
+        if error := _review_error(row):
+            return error
         lines = conn.execute(
             "SELECT s.speaker_label, t.text FROM transcripts t JOIN speakers s ON s.id = t.speaker_id"
             " WHERE t.meeting_id = %s ORDER BY t.seq", (meeting_id,)).fetchall()
@@ -454,8 +648,15 @@ def regenerate_report(meeting_id):
     except Exception as error:
         return jsonify({"error": f"The local AI model could not be reached ({type(error).__name__})."}), 502
     with connect() as conn:
-        conn.execute("UPDATE meetings SET summary = %s WHERE id = %s", (insights["summary"], meeting_id))
-        _store_insights(conn, meeting_id, insights["decisions"], insights["action_items"])
+        current = _review_meeting(conn, meeting_id, lock=True)
+        if error := _review_error(current):
+            return error
+        if current["insights_revision"] != row["insights_revision"]:
+            return _stale_review()
+        conn.execute(
+            "UPDATE meetings SET summary = %s, insights_draft = %s, insights_revision = insights_revision + 1"
+            " WHERE id = %s", (insights["summary"], Jsonb(_draft_insights(insights)), meeting_id),
+        )
         _changed(conn, meeting_id)
         audit(conn, "meeting_regenerated", f"meeting {meeting_id}", actor=g.user)
         return jsonify(_full_meeting(conn, meeting_id))
@@ -515,7 +716,7 @@ def admin_overview():
         ).fetchone()
         users = conn.execute(
             "SELECT u.id, u.username, u.email, u.role_id, u.executive_id, x.username AS executive,"
-            " u.is_active, u.created_at, u.last_login_at,"
+            " u.is_active, u.created_at, u.last_login_at, u.company_title, u.voice_enrolled_at,"
             " (u.locked_until IS NOT NULL AND u.locked_until > now()) AS locked,"
             " (SELECT COUNT(*) FROM meetings m WHERE m.user_id = u.id) AS meetings,"
             " (SELECT COUNT(*) FROM users t WHERE t.executive_id = u.id) AS team_size"
@@ -530,6 +731,7 @@ def admin_overview():
             "id": u["id"], "username": u["username"], "email": u["email"], "roleId": u["role_id"],
             "role": ROLE_NAMES[u["role_id"]], "executiveId": u["executive_id"], "executive": u["executive"],
             "teamSize": u["team_size"], "isActive": u["is_active"],
+            "companyTitle": u["company_title"], "voiceEnrolledAt": _iso(u["voice_enrolled_at"]),
             "locked": u["locked"], "meetings": u["meetings"],
             "createdAt": _iso(u["created_at"]), "lastLogin": _iso(u["last_login_at"]),
         } for u in users],
@@ -557,21 +759,24 @@ def admin_create_user():
             error = _team_error(conn, role_id, executive_id)
             if error:
                 return jsonify({"error": error}), 400
-            conn.execute(
-                "INSERT INTO users (username, email, password_hash, role_id, executive_id)"
-                " VALUES (%s, %s, %s, %s, %s)",
-                (username, _clean(body.get("email"), 200), generate_password_hash(password), role_id, executive_id),
-            )
+            user_id = conn.execute(
+                "INSERT INTO users (username, email, password_hash, role_id, executive_id, company_title)"
+                " VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (username, _clean(body.get("email"), 200), generate_password_hash(password), role_id, executive_id,
+                 _clean(body.get("companyTitle"), 120)),
+            ).fetchone()["id"]
             audit(conn, "user_created", f"{username} ({ROLE_NAMES[role_id]})", actor=g.user)
     except errors.UniqueViolation:
         return jsonify({"error": "That username is taken."}), 409
-    return jsonify({"ok": True}), 201
+    return jsonify({"ok": True, "id": user_id}), 201
 
 
 @bp.route("/api/admin/users/<int:user_id>", methods=["PATCH"])
 @admin_required
 def admin_update_user(user_id):
     body = request.get_json(silent=True) or {}
+    if "password" in body and len(str(body["password"])) < MIN_PASSWORD:
+        return jsonify({"error": f"Password must be at least {MIN_PASSWORD} characters."}), 400
     if user_id == g.user["id"] and ("roleId" in body or "isActive" in body):
         # Keeps at least one working admin: nobody can demote or disable themselves.
         return jsonify({"error": "You can't change your own role or status."}), 400
@@ -602,8 +807,6 @@ def admin_update_user(user_id):
             audit(conn, "user_status_changed", f"{target['username']} active={bool(body['isActive'])}", actor=g.user)
         if "password" in body:
             password = str(body["password"])
-            if len(password) < MIN_PASSWORD:
-                return jsonify({"error": f"Password must be at least {MIN_PASSWORD} characters."}), 400
             conn.execute(
                 "UPDATE users SET password_hash = %s, failed_logins = 0, locked_until = NULL WHERE id = %s",
                 (generate_password_hash(password), user_id),
@@ -612,6 +815,14 @@ def admin_update_user(user_id):
         if body.get("unlock"):
             conn.execute("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = %s", (user_id,))
             audit(conn, "user_unlocked", target["username"], actor=g.user)
+        if "companyTitle" in body:
+            conn.execute("UPDATE users SET company_title = %s WHERE id = %s",
+                         (_clean(body["companyTitle"], 120), user_id))
+            audit(conn, "company_title_updated", target["username"], actor=g.user)
+        if body.get("removeVoice") is True:
+            conn.execute("UPDATE users SET voice_embedding = NULL, voice_model = NULL, voice_enrolled_at = NULL"
+                         " WHERE id = %s", (user_id,))
+            audit(conn, "voice_removed", target["username"], actor=g.user)
     return jsonify({"ok": True})
 
 

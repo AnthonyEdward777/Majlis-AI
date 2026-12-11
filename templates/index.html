@@ -603,9 +603,38 @@
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
         }
+        .review-status, .review-notes { color: var(--ink-2); padding: 10px 16px; }
+        .review-controls { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 12px; }
+        .review-controls:has(> [hidden] + [hidden]) { display: none; }
+        #view-results [data-reviewer][hidden], #view-results [data-owner][hidden] { display: none; }
+        @media print { .review-controls { display: none !important; } }
+        .review-notes { border-bottom: 1px solid var(--hairline); }
+        .action-heading { display: flex; align-items: baseline; gap: 8px; justify-content: space-between; direction: ltr; }
+        .action-heading > div { min-width: 0; overflow-wrap: anywhere; }
+        .action-source { flex: none; padding-inline: 8px; font-size: 12px; }
+        .reviewed-label { display: inline-block; margin-inline-start: 6px; font-size: 12px; color: var(--ink-2); }
+        .review-source-mark { background: color-mix(in srgb, var(--danger) 12%, transparent); padding: 0;
+            text-decoration: underline 2px var(--danger); text-underline-offset: .22em; scroll-margin-block: 30px; }
+        .review-source-mark:focus { outline: none; }
+        .review-source-status { color: var(--ink-2); margin-top: 4px; font-size: 12px; }
+        .review-dialog { width: min(640px, calc(100vw - 32px)); max-height: 85vh; }
+        .review-dialog .field { width: 100%; }
+        .review-dialog textarea { min-height: 58px; resize: vertical; }
+        .review-dialog section + section { margin-top: 20px; }
+        .review-dialog .edit-row { display: grid; gap: 7px; margin: 8px 0; }
+        .review-dialog .edit-row > button { justify-self: start; }
+        .insight-editor-field { display: grid; gap: 4px; }
+        .insight-editor-field > span, .review-source-picker { color: var(--ink-2); font-size: 13px; }
+        .review-source-picker summary { cursor: pointer; }
+        .review-source-picker .field { margin-top: 6px; }
+        .review-source-picker .source-excerpt-preview { margin: 6px 0 0; }
+        .review-dialog .voice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 12px; }
+        .review-dialog audio { width: 100%; margin-top: 10px; }
+        #reviewer-row label { align-self: center; flex-shrink: 0; }
+        #reviewer-row[hidden], .review-notes[hidden] { display: none; }
     </style>
 </head>
-<body data-role="{{ g.user.role_id }}">
+<body data-role="{{ g.user.role_id }}" data-user-id="{{ g.user.id }}">
 <div class="app">
 
     <aside class="sidebar">
@@ -703,7 +732,7 @@
                 <div class="page-head">
                     <div>
                         <h2 class="large-title">New Analysis</h2>
-                        <p class="page-sub">Add the recording and a voice sample for each speaker</p>
+                        <p class="page-sub">Add a recording and select the people who attended.</p>
                     </div>
                 </div>
 
@@ -728,13 +757,22 @@
 
                 <div class="group">
                     <div class="group-head">
-                        <h3>Speakers</h3>
-                        <button type="button" class="btn btn-quiet" id="add-speaker" onclick="addSpeaker()"><i data-lucide="user-plus"></i>Add speaker</button>
+                        <h3>Meeting attendees</h3>
+                        <button type="button" class="btn btn-quiet" id="add-speaker" onclick="addSpeaker()"><i data-lucide="user-plus"></i>Add guest</button>
+                    </div>
+                    <div class="form-row">
+                        <select class="field" id="attendee-picker" aria-label="Enrolled attendee"></select>
+                        <button type="button" class="btn btn-secondary" id="add-attendee" onclick="addAttendee()">Add attendee</button>
+                    </div>
+                    <div id="meeting-attendees"></div>
+                    <div class="form-row" id="reviewer-row" hidden>
+                        <label for="meeting-reviewer">Executive reviewer</label>
+                        <select class="field" id="meeting-reviewer" onchange="updateAnalyzeButton()"></select>
                     </div>
                     <div id="speaker-list"></div>
                 </div>
                 <details class="fold"><summary>How voice samples work</summary>
-                    <p>Each person reads aloud for about 20 seconds so Majlis can recognise their voice. Record one person at a time, close to the mic. Samples stay in this tab and are only sent with the analysis.</p>
+                    <p>Registered attendees use voices enrolled by an admin and can access this report. For a guest, record about 20 seconds of their voice. Select only people who were present.</p>
                 </details>
 
                 <label class="check keep-audio"><input type="checkbox" id="keep-audio" checked>Keep the recording so I can play back parts of the transcript</label>
@@ -776,7 +814,7 @@
                     </div>
                     <div class="head-actions">
                         <button type="button" class="btn icon-btn" data-owner onclick="renameMeeting()" title="Rename" aria-label="Rename meeting"><i data-lucide="pencil"></i></button>
-                        <button type="button" class="btn icon-btn" data-owner id="btn-regenerate" onclick="regenerateReport()" title="Regenerate summary, decisions and action items" aria-label="Regenerate"><i data-lucide="refresh-cw"></i></button>
+                        <button type="button" class="btn icon-btn" data-reviewer id="btn-regenerate" onclick="regenerateReport()" title="Regenerate summary and draft insights" aria-label="Regenerate"><i data-lucide="refresh-cw"></i></button>
                         <button type="button" class="btn icon-btn icon-danger" data-owner onclick="deleteMeeting()" title="Delete meeting" aria-label="Delete meeting"><i data-lucide="trash-2"></i></button>
                         <div class="export-group" role="group" aria-label="Export report">
                             <button type="button" class="btn btn-primary" onclick="exportReport('pdf')"><i data-lucide="download"></i>Export PDF</button>
@@ -806,6 +844,14 @@
                     </div>
                 </div>
 
+                <div class="group review-panel">
+                    <div class="group-head"><h3>Executive review</h3></div>
+                    <p class="review-status" id="review-status"></p>
+                    <div class="review-controls">
+                        <button type="button" class="btn btn-secondary" id="edit-insights" data-reviewer onclick="openInsightEditor()">Edit draft</button>
+                        <button type="button" class="btn btn-primary" id="publish-insights" data-reviewer onclick="publishInsights()">Publish insights</button>
+                    </div>
+                </div>
                 <div class="group">
                     <div class="group-head"><h3>Decisions</h3></div>
                     <ul id="decisions" class="insight-list arabic" dir="auto"></ul>
@@ -827,6 +873,7 @@
                             <input type="search" id="transcript-search" oninput="filterTranscript()" placeholder="Search" aria-label="Search transcript">
                         </div>
                     </div>
+                    <div id="report-attendees" class="review-notes" hidden></div>
                     <div class="player" id="player" hidden>
                         <button type="button" class="icon-btn" id="player-toggle" onclick="togglePlayer()" aria-label="Play recording"><i data-lucide="play"></i></button>
                         <span class="num player-time" id="player-time">0:00</span>
@@ -846,8 +893,8 @@
             <section id="view-history" class="view-section">
                 <div class="page-head">
                     <div>
-                        <h2 class="large-title">{{ 'History & Team' if g.user.role_id == 2 else 'History' }}</h2>
-                        <p class="page-sub">{{ "Your meetings and your team's" if g.user.role_id == 2 else 'Past meetings' }}</p>
+                        <h2 class="large-title">History</h2>
+                        <p class="page-sub">Past meetings you can access</p>
                     </div>
                     <div class="head-actions">
                         <button class="btn btn-quiet btn-danger" id="clear-history" onclick="clearHistory()" hidden><i data-lucide="trash-2"></i>Clear my history</button>
@@ -858,13 +905,11 @@
                         <i data-lucide="search"></i>
                         <input type="search" id="history-search" oninput="renderHistory()" placeholder="Search title, summary or person" aria-label="Search meetings">
                     </div>
-                    {% if g.user.role_id == 2 %}
                     <select class="field seg-source" id="history-scope" onchange="renderHistory()" aria-label="Whose meetings">
                         <option value="all">All</option>
                         <option value="mine">Mine</option>
-                        <option value="team">Team</option>
+                        <option value="team">Shared with me</option>
                     </select>
-                    {% endif %}
                     <select class="field seg-source" id="history-range" onchange="renderHistory()" aria-label="Date range">
                         <option value="0">Any time</option>
                         <option value="7">7 days</option>
@@ -908,7 +953,7 @@
                 <div class="page-head">
                     <div>
                         <h2 class="large-title">Admin</h2>
-                        <p class="page-sub">Accounts, roles and teams</p>
+                        <p class="page-sub">Accounts, company roles and enrolled voices</p>
                     </div>
                 </div>
 
@@ -927,12 +972,12 @@
                         <input class="field" id="new-password" type="password" placeholder="Password (10+ characters)" aria-label="Password" minlength="10" required autocomplete="new-password">
                     </div>
                     <div class="form-row">
-                        <select class="field" id="new-role" aria-label="Role" onchange="syncNewTeam()">
+                        <input class="field" id="new-company-title" placeholder="Company job title" aria-label="Company job title" maxlength="120">
+                        <select class="field" id="new-role" aria-label="Majlis access role">
                             <option value="3">Normal User</option>
                             <option value="2">Executive</option>
                         </select>
-                        <select class="field" id="new-team" aria-label="Executive team"></select>
-                        <button class="btn btn-primary" type="submit"><i data-lucide="user-plus"></i>Create account</button>
+                        <button class="btn btn-primary" type="submit"><i data-lucide="user-plus"></i>Create and enroll</button>
                     </div>
                     <p class="form-error" id="add-user-error" role="alert"></p>
                 </form>
@@ -996,6 +1041,46 @@
         <menu>
             <button class="btn btn-secondary" type="button" id="pw-cancel">Cancel</button>
             <button class="btn btn-primary" type="submit" id="pw-submit">Reset password</button>
+        </menu>
+    </form>
+</dialog>
+
+<dialog id="voice-dialog" class="review-dialog" aria-labelledby="voice-title">
+    <form id="voice-form">
+        <h3 id="voice-title">Voice enrollment</h3>
+        <p>Record one person for about 20 seconds or upload their recording. Majlis saves a voice fingerprint.</p>
+        <div class="voice-actions">
+            <button class="btn btn-secondary" id="voice-record" type="button">Record voice</button>
+            <label for="voice-upload">Upload audio</label>
+            <input id="voice-upload" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg">
+        </div>
+        <audio id="voice-preview" controls hidden></audio>
+        <p id="voice-status" aria-live="polite"></p>
+        <menu>
+            <button class="btn btn-secondary" type="button" onclick="document.getElementById('voice-dialog').close()">Cancel</button>
+            <button class="btn btn-primary" type="submit" id="voice-save" disabled>Save enrollment</button>
+        </menu>
+    </form>
+</dialog>
+
+<dialog id="insights-dialog" class="review-dialog" aria-labelledby="insights-title">
+    <form id="insights-form">
+        <h3 id="insights-title">Edit draft insights</h3>
+        <p>Save your corrections, then publish when the attendees should see them.</p>
+        <section>
+            <h4>Decisions</h4>
+            <div id="decision-editor"></div>
+            <button class="btn btn-secondary" type="button" onclick="addInsightField('decision')">Add decision</button>
+        </section>
+        <section>
+            <h4>Action items</h4>
+            <div id="action-editor"></div>
+            <button class="btn btn-secondary" type="button" onclick="addInsightField('action')">Add action item</button>
+        </section>
+        <p id="insights-error" class="form-error" role="alert"></p>
+        <menu>
+            <button class="btn btn-secondary" type="button" onclick="document.getElementById('insights-dialog').close()">Cancel</button>
+            <button class="btn btn-primary" type="submit" id="insights-save">Save draft</button>
         </menu>
     </form>
 </dialog>

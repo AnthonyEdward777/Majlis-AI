@@ -3,19 +3,20 @@
 import unittest
 
 import _testdb
-from test_accounts import add_user, setup_admin, sign_in, user_id
+from test_accounts import add_user, attendee, setup_admin, sign_in, user_id
 
 import accounts
 import graph
 from db import connect
 
 
-def meeting(owner, speakers, tasks=(), decisions=()):
+def meeting(owner, speakers, tasks=(), decisions=(), *, executive=None):
     return accounts.save_meeting(user_id(owner), f"{owner}.wav", {
         "summary": "", "decisions": list(decisions),
         "action_items": [{"description": d, "responsible_person": who, "deadline": ""} for d, who in tasks],
         "speaker_transcript": [{"speaker": s, "text": "hello", "start": i, "end": i + 1} for i, s in enumerate(speakers)],
-    })
+    }, attendees=[attendee(owner), attendee(executive)] if executive else None,
+        reviewer_id=user_id(executive) if executive else None)
 
 
 def people_of(username):
@@ -61,7 +62,9 @@ class GraphTests(unittest.TestCase):
 
     def test_name_match_without_voice_and_tasks_link_to_owner(self):
         m = meeting("ann", ["Omar Khaled", "Sara"], tasks=[("Send the plan", "Omar"), ("Book a room", "Karim")],
-                    decisions=["Raise the budget"])
+                    decisions=["Raise the budget"], executive="exec")
+        self.assertFalse(any(n["type"] in {"task", "decision"} for n in self.graph_of("ann")["nodes"]))
+        self.assertEqual(sign_in("exec").post(f"/api/reports/{m}/insights", json={"revision": 0}).status_code, 200)
         data = self.graph_of("ann")  # links by name on first read
         nodes = {n["id"]: n for n in data["nodes"]}
         omar = next(n for n in data["nodes"] if n["type"] == "person" and n["label"] == "Omar Khaled")
@@ -74,21 +77,23 @@ class GraphTests(unittest.TestCase):
                        "type": "DECIDED"}, data["edges"])
 
     def test_graph_follows_meeting_permissions(self):
-        meeting("ann", ["Omar"])
+        meeting("ann", ["Omar"], executive="exec")
+        meeting("ann", ["Private Teammate"])
         meeting("bob", ["Secret Person"])
         labels = lambda u: {n["label"] for n in self.graph_of(u)["nodes"] if n["type"] == "person"}
-        self.assertEqual(labels("ann"), {"Omar"})
+        self.assertEqual(labels("ann"), {"Omar", "Private Teammate"})
         self.assertEqual(labels("exec"), {"Omar"})
         self.assertEqual(labels("bob"), {"Secret Person"})
         self.assertEqual(self.admin.get("/api/graph").status_code, 403)
-        # The Executive sees the team member's people but cannot edit them.
+        # The executive can see people in an attended meeting but cannot edit them.
         omar = next(n for n in self.graph_of("exec")["nodes"] if n["type"] == "person")
         self.assertFalse(omar["mine"])
         r = sign_in("exec").patch(f"/api/people/{omar['personId']}", json={"name": "X"})
         self.assertEqual(r.status_code, 404)
 
     def test_rename_and_merge(self):
-        meeting("ann", ["Mohamed"], tasks=[("Call the bank", "Mohamed")])
+        m = meeting("ann", ["Mohamed"], tasks=[("Call the bank", "Mohamed")], executive="exec")
+        self.assertEqual(sign_in("exec").post(f"/api/reports/{m}/insights", json={"revision": 0}).status_code, 200)
         meeting("ann", ["محمد"])
         self.graph_of("ann")
         first, second = people_of("ann")

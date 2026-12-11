@@ -117,6 +117,7 @@ function switchView(viewId) {
     if (viewId === 'history') renderHistory();
     if (viewId === 'admin') renderAdmin();
     if (viewId === 'graph') renderGraph();
+    if (viewId === 'analyze') loadSpeakerDirectory();
 
     const changed = viewId !== currentView;
     currentView = viewId;
@@ -206,6 +207,7 @@ function meetingRow(r, deletable) {
     row.querySelector('.meeting-name').textContent = r.title || r.fileName;
     const meta = row.querySelector('.meeting-meta');
     meta.textContent = reportMeta(r);
+    if (r.canReview && r.hasUnpublishedInsights) meta.append(' · Ready for review');
     if (r.mine === false) {
         const who = document.createElement('span');
         who.className = 'meeting-owner';
@@ -250,7 +252,7 @@ function emptyState(icon, title, text, withButton) {
 }
 
 function renderDashboard() {
-    const reports = loadReports().filter(r => r.mine !== false);
+    const reports = loadReports();
     const seconds = reports.reduce((sum, r) => sum + (r.duration || 0), 0);
     document.getElementById('stat-meetings').textContent = reports.length;
     document.getElementById('dashboard-sub').textContent = reports.length
@@ -402,6 +404,63 @@ let nextSpeakerId = 1;
 let recorder = null;      // { speaker, capture, stream, startedAt, timer }
 const samplePlayer = new Audio();
 let playingSpeaker = null;
+let speakerDirectory = [];
+let selectedAttendees = [];
+
+function attendeeLabel(person) {
+    return [person.username, person.companyTitle].filter(Boolean).join(' · ');
+}
+
+async function loadSpeakerDirectory() {
+    try {
+        speakerDirectory = await api('GET', '/api/directory');
+        const available = new Set(speakerDirectory.map(person => person.id));
+        selectedAttendees = selectedAttendees.filter(id => available.has(id));
+        renderAttendees();
+    } catch (error) { showToast(error.message, true); }
+}
+
+function roster() {
+    return selectedAttendees.map(id => speakerDirectory.find(person => person.id === id)).filter(Boolean);
+}
+
+function renderAttendees() {
+    const picker = document.getElementById('attendee-picker');
+    const selected = picker.value;
+    const available = speakerDirectory.filter(person => !selectedAttendees.includes(person.id));
+    picker.replaceChildren(new Option(available.length ? 'Choose an enrolled attendee' : 'No enrolled attendees available', ''),
+        ...available.map(person => new Option(attendeeLabel(person), person.id)));
+    if (available.some(person => String(person.id) === selected)) picker.value = selected;
+    const people = roster();
+    document.getElementById('meeting-attendees').replaceChildren(...people.map(person => {
+        const row = el('div', 'row');
+        const remove = el('button', 'btn btn-quiet', 'Remove');
+        remove.type = 'button';
+        remove.setAttribute('aria-label', 'Remove ' + person.username);
+        remove.onclick = () => {
+            selectedAttendees = selectedAttendees.filter(id => id !== person.id);
+            renderAttendees();
+        };
+        row.append(el('span', '', attendeeLabel(person)), remove);
+        return row;
+    }));
+    const reviewer = document.getElementById('meeting-reviewer');
+    const previous = reviewer.value;
+    const executives = people.filter(person => person.roleId === 2);
+    reviewer.replaceChildren(new Option('Choose an executive', ''),
+        ...executives.map(person => new Option(attendeeLabel(person), person.id)));
+    if (executives.length === 1) reviewer.value = executives[0].id;
+    else if (executives.some(person => String(person.id) === previous)) reviewer.value = previous;
+    document.getElementById('reviewer-row').hidden = executives.length === 0;
+    refreshSpeakers();
+}
+
+function addAttendee() {
+    const chosen = Number(document.getElementById('attendee-picker').value);
+    if (!chosen || selectedAttendees.includes(chosen) || speakers.length + selectedAttendees.length >= MAX_SPEAKERS) return;
+    selectedAttendees.push(chosen);
+    renderAttendees();
+}
 
 function speakerInitial(name) {
     const first = [...(name || '').trim()][0];
@@ -409,7 +468,7 @@ function speakerInitial(name) {
 }
 
 function addSpeaker(focus = true) {
-    if (speakers.length >= MAX_SPEAKERS) return;
+    if (speakers.length + selectedAttendees.length >= MAX_SPEAKERS) return;
     const s = { id: nextSpeakerId++, name: `Speaker ${speakers.length + 1}`, sample: null, url: null, duration: 0, busy: false };
 
     const block = document.createElement('div');
@@ -462,9 +521,16 @@ function removeSpeaker(s) {
 }
 
 function speakerProblems() {
-    const names = speakers.map(s => s.name.trim());
+    const people = roster();
+    const names = [...people.map(person => person.username), ...speakers.map(s => s.name.trim())];
     const missing = speakers.filter(s => !s.sample).map(s => s.name.trim() || 'every speaker');
-    if (!speakers.length) return 'Add at least one speaker.';
+    if (!names.length) return 'Add at least one attendee or guest speaker.';
+    if (document.body.dataset.role === '2' && !selectedAttendees.includes(Number(document.body.dataset.userId))) {
+        return 'Add your enrolled voice as an attendee.';
+    }
+    if (people.filter(person => person.roleId === 2).length > 1 && !document.getElementById('meeting-reviewer').value) {
+        return 'Choose an attending executive to review the report.';
+    }
     if (names.some(n => !n)) return 'Give every speaker a name.';
     if (new Set(names.map(n => n.toLowerCase())).size !== names.length) return 'Two speakers have the same name';
     if (recorder || speakers.some(s => s.busy)) return 'Finish the recording first.';
@@ -506,7 +572,9 @@ function refreshSpeakers() {
         play.innerHTML = `<i data-lucide="${playingSpeaker === s ? 'square' : 'play'}"></i>`;
         remove.disabled = Boolean(isRecording || s.busy);
     });
-    document.getElementById('add-speaker').disabled = speakers.length >= MAX_SPEAKERS;
+    const full = speakers.length + selectedAttendees.length >= MAX_SPEAKERS;
+    document.getElementById('add-speaker').disabled = full;
+    document.getElementById('add-attendee').disabled = full || speakerDirectory.length === selectedAttendees.length;
     lucide.createIcons();
     updateAnalyzeButton();
 }
@@ -779,6 +847,8 @@ async function analyze() {
     const formData = new FormData();
     formData.append('audio', file);
     formData.append('keep_audio', document.getElementById('keep-audio').checked ? '1' : '0');
+    selectedAttendees.forEach(id => formData.append('attendee_id', id));
+    formData.append('reviewer_id', document.getElementById('meeting-reviewer').value);
     speakers.forEach(s => {
         formData.append('speaker_name', s.name.trim());
         formData.append('speaker_sample', s.sample, `speaker-${s.id}.wav`);
@@ -798,6 +868,8 @@ async function analyze() {
         stopProgress();
         setNavBusy(false);
         resetUpload();
+        selectedAttendees = [];
+        renderAttendees();
 
         if (currentView === 'loading') {
             openReport(report.id, false);
@@ -872,21 +944,29 @@ function setParagraphs(el, text) {
 }
 
 function renderReport(report) {
+    clearTranscriptReview();
     const mine = report.mine !== false;
     document.getElementById('report-title').textContent = report.title || report.fileName;
     document.getElementById('report-meta').textContent =
         `${report.fileName}, ${reportMeta(report)}${mine ? '' : `, uploaded by ${report.owner}`}`;
-    // Only the owner can correct, regenerate or delete; an Executive reading a team member's meeting is read-only.
     document.querySelectorAll('#view-results [data-owner]').forEach(b => { b.hidden = !mine || report.unsaved; });
+    renderInsightReview(report);
     document.querySelector('.export-group').classList.toggle('with-divider', mine && !report.unsaved);
     document.getElementById('summary-editor').hidden = true;
     document.getElementById('summary').hidden = false;
     setParagraphs(document.getElementById('summary'), report.summary);
 
     const decisions = document.getElementById('decisions');
+    const decisionEdits = report.insightEdits || [];
     decisions.replaceChildren(...(report.decisions?.length
-        ? report.decisions.map(d => el('li', '', d))
-        : [el('li', 'insight-empty', 'No decisions were found in this meeting.')]));
+        ? report.decisions.map(d => {
+            const row = el('li', '', d);
+            const edit = decisionEdits.find(e => e.after.decisions.includes(d) && !e.before.decisions.includes(d));
+            if (edit) row.append(reviewedLabel(edit));
+            return row;
+        })
+        : [el('li', 'insight-empty', !report.canReview && !report.insightsPublished
+            ? 'Decisions not assigned yet. Wait for the executive to publish.' : 'No decisions recorded.')]));
 
     const items = document.getElementById('action-items');
     items.replaceChildren(...(report.actionItems?.length
@@ -904,10 +984,22 @@ function renderReport(report) {
             meta.append(field('Responsible', a.responsiblePerson), field('Deadline', a.deadline));
             const text = el('div', '', a.description);
             text.dir = 'auto';
-            row.append(text, meta);
+            const heading = el('div', 'action-heading');
+            heading.append(text);
+            if (a.reviewReference?.source) {
+                const source = el('button', 'btn btn-quiet action-source', 'View transcript');
+                source.type = 'button';
+                source.setAttribute('aria-label', 'View transcript for ' + a.description);
+                source.onclick = () => showTranscriptReview(a.reviewReference);
+                heading.append(source);
+            } else if (a.reviewReference) {
+                heading.append(reviewedLabel(a.reviewReference));
+            }
+            row.append(heading, meta);
             return row;
         })
-        : [el('div', 'insight-empty', 'No action items were found in this meeting.')]));
+        : [el('div', 'insight-empty', !report.canReview && !report.insightsPublished
+            ? 'Action items not assigned yet. Wait for the executive to publish.' : 'No action items recorded.')]));
 
     const transcriptDiv = document.getElementById('transcript');
     transcriptDiv.replaceChildren();
@@ -1106,6 +1198,7 @@ audioEl.addEventListener('loadedmetadata', () => {
     document.getElementById('player-duration').textContent = formatTime(audioEl.duration || 0);
 });
 ['play', 'pause', 'ended'].forEach(type => audioEl.addEventListener(type, () => {
+    if (type === 'play') clearTranscriptReview();
     const playing = !audioEl.paused;
     const btn = document.getElementById('player-toggle');
     btn.innerHTML = `<i data-lucide="${playing ? 'pause' : 'play'}"></i>`;
@@ -1247,7 +1340,7 @@ async function saveSummary() {
 }
 
 async function regenerateReport() {
-    if (!confirm('Re-run the AI over the current transcript? This replaces the summary, decisions and action items (including any edits to them).')) return;
+    if (!confirm('Regenerate the summary and draft decisions and action items? Previously published decisions and action items stay visible until you publish again.')) return;
     const btn = document.getElementById('btn-regenerate');
     btn.disabled = true;
     btn.setAttribute('aria-busy', 'true');
@@ -1255,6 +1348,192 @@ async function regenerateReport() {
     try { adoptReport(await api('POST', `/api/reports/${currentReport.id}/regenerate`)); showToast('Results regenerated'); }
     catch (error) { showToast(error.message, true); }
     finally { btn.disabled = false; btn.removeAttribute('aria-busy'); }
+}
+
+function renderInsightReview(report) {
+    const reviewer = Boolean(report.canReview && !report.unsaved);
+    document.querySelectorAll('#view-results [data-reviewer]').forEach(button => { button.hidden = !reviewer; });
+    document.getElementById('publish-insights').disabled = reviewer && !report.hasUnpublishedInsights;
+    const status = document.getElementById('review-status');
+    if (reviewer && report.hasUnpublishedInsights) {
+        status.textContent = report.insightsPublished
+            ? 'You are viewing unpublished changes. Attendees see the last published version.'
+            : 'Draft. Attendees will see the decisions and action items after you publish.';
+    } else if (report.insightsPublished) {
+        status.textContent = 'Published by ' + report.insightsPublishedBy + ' · ' + formatWhen(report.insightsPublishedAt);
+    } else {
+        status.textContent = 'Waiting for an attending executive to publish.';
+    }
+    const attendees = document.getElementById('report-attendees');
+    attendees.hidden = !report.attendees?.length;
+    attendees.textContent = attendees.hidden ? '' : 'Attendees: ' + report.attendees.map(attendeeLabel).join(', ');
+}
+
+let activeReviewExcerpt = null;
+
+function reviewedLabel(edit) {
+    const label = el('span', 'reviewed-label', 'Edited');
+    label.title = 'Edited by ' + edit.by + ' · ' + formatWhen(edit.at);
+    return label;
+}
+
+function clearTranscriptReview() {
+    if (!activeReviewExcerpt) return;
+    const { mark, note } = activeReviewExcerpt;
+    mark.replaceWith(document.createTextNode(mark.textContent));
+    note.remove();
+    activeReviewExcerpt = null;
+}
+
+function showTranscriptReview(reference) {
+    const { lineId, quote, start } = reference.source;
+    const card = document.querySelector('#transcript .transcript-card[data-line-id="' + lineId + '"]');
+    const text = card?.querySelector('.transcript-text');
+    const original = card?._line.text || '';
+    if (!text || !Number.isInteger(start) || original.slice(start, start + quote.length) !== quote) {
+        showToast('This transcript excerpt is no longer available.', true);
+        return;
+    }
+    if (text.hidden) {
+        showToast('Finish editing this transcript line first.', true);
+        return;
+    }
+
+    stopAudio();
+    const search = document.getElementById('transcript-search');
+    if (search.value) {
+        search.value = '';
+        filterTranscript();
+    } else {
+        clearTranscriptReview();
+    }
+    const mark = el('mark', 'review-source-mark', quote);
+    const note = el('p', 'review-source-status', 'Edited by ' + reference.by + ' · ' + formatWhen(reference.at));
+    note.id = 'active-review-source-status';
+    mark.tabIndex = -1;
+    mark.setAttribute('aria-describedby', note.id);
+    text.replaceChildren(original.slice(0, start), mark, original.slice(start + quote.length));
+    text.after(note);
+    activeReviewExcerpt = { mark, note };
+    mark.focus({ preventScroll: true });
+    mark.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center', inline: 'nearest' });
+}
+
+let editedInsightReport = null;
+
+function addInsightField(kind, item, index) {
+    const row = el('div', 'edit-row');
+    if (Number.isInteger(index)) row.dataset.draftIndex = index;
+    const field = (tag, title, value, key, maxLength) => {
+        const input = el(tag, 'field');
+        input.dataset.key = key;
+        input.dir = 'auto';
+        input.value = value || '';
+        input.placeholder = title;
+        input.setAttribute('aria-label', title);
+        input.maxLength = maxLength;
+        const label = el('label', 'insight-editor-field');
+        label.append(el('span', '', title), input);
+        row.append(label);
+    };
+    if (kind === 'decision') field('textarea', 'Decision', item, 'description', 2000);
+    else {
+        field('textarea', 'Action item', item?.description, 'description', 2000);
+        field('input', 'Responsible person', item?.responsiblePerson, 'responsiblePerson', 200);
+        field('input', 'Deadline', item?.deadline, 'deadline', 200);
+        if (currentReport?.lines.some(line => line.id != null && line.text)) row.append(transcriptSourcePicker());
+    }
+    const remove = el('button', 'btn btn-quiet', 'Remove');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', 'Remove ' + (kind === 'decision' ? 'decision' : 'action item'));
+    remove.onclick = () => row.remove();
+    row.append(remove);
+    document.getElementById(kind + '-editor').append(row);
+}
+
+function transcriptSourcePicker() {
+    const picker = el('details', 'review-source-picker');
+    const lineSelect = el('select', 'field');
+    lineSelect.setAttribute('aria-label', 'Transcript passage');
+    lineSelect.dataset.sourceLine = '';
+    lineSelect.append(new Option('Choose a transcript passage', ''), ...currentReport.lines
+        .filter(line => line.id != null && line.text)
+        .map(line => new Option((line.start == null ? '' : formatTime(line.start) + ' · ') + line.speaker, line.id)));
+    const preview = el('p', 'source-excerpt-preview');
+    preview.dir = 'auto';
+    preview.hidden = true;
+    const quote = el('input', 'field');
+    quote.dataset.sourceQuote = '';
+    quote.dir = 'auto';
+    quote.maxLength = 240;
+    quote.placeholder = 'Exact words to underline';
+    quote.setAttribute('aria-label', 'Exact words to underline');
+    lineSelect.onchange = () => {
+        const line = currentReport.lines.find(line => String(line.id) === lineSelect.value);
+        preview.hidden = !line;
+        preview.textContent = line?.text || '';
+        quote.value = '';
+    };
+    picker.append(el('summary', '', 'Link a transcript excerpt'), lineSelect, preview, quote);
+    return picker;
+}
+
+function openInsightEditor() {
+    if (!currentReport?.canReview) return;
+    editedInsightReport = { id: currentReport.id, revision: currentReport.insightsRevision };
+    document.getElementById('decision-editor').replaceChildren();
+    document.getElementById('action-editor').replaceChildren();
+    document.getElementById('insights-error').textContent = '';
+    currentReport.decisions.forEach(value => addInsightField('decision', value));
+    currentReport.actionItems.forEach((value, index) => addInsightField('action', value, index));
+    document.getElementById('insights-dialog').showModal();
+}
+
+document.getElementById('insights-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const target = editedInsightReport;
+    if (!target) return;
+    const collection = id => [...document.querySelectorAll('#' + id + ' .edit-row')]
+        .map(row => {
+            const fields = Object.fromEntries([...row.querySelectorAll('[data-key]')]
+                .map(input => [input.dataset.key, input.value.trim()]));
+            if (!Object.values(fields).some(Boolean)) return null;
+            const sourceLine = row.querySelector('[data-source-line]')?.value;
+            const sourceQuote = row.querySelector('[data-source-quote]')?.value.trim();
+            if (row.dataset.draftIndex !== undefined) fields.draftIndex = Number(row.dataset.draftIndex);
+            if (sourceLine || sourceQuote) fields.source = { lineId: Number(sourceLine), quote: sourceQuote || '' };
+            return fields;
+        }).filter(Boolean);
+    const button = document.getElementById('insights-save');
+    button.disabled = true;
+    try {
+        const result = await api('PATCH', '/api/reports/' + target.id + '/insights', {
+            revision: target.revision,
+            decisions: collection('decision-editor').map(item => item.description),
+            actionItems: collection('action-editor'),
+        });
+        if (currentReport?.id === target.id && currentView === 'results') adoptReport(result);
+        document.getElementById('insights-dialog').close();
+        showToast('Draft saved');
+    } catch (error) {
+        document.getElementById('insights-error').textContent = error.message;
+    } finally { button.disabled = false; }
+});
+
+async function publishInsights() {
+    const target = currentReport;
+    if (!target?.canReview || !target.hasUnpublishedInsights) return;
+    if (!confirm('Publish these decisions and action items to the meeting attendees?')) return;
+    const button = document.getElementById('publish-insights');
+    button.disabled = true;
+    try {
+        const report = await api('POST', '/api/reports/' + target.id + '/insights', { revision: target.insightsRevision });
+        if (currentReport?.id === target.id && currentView === 'results') adoptReport(report);
+        showToast('Insights published');
+    } catch (error) {
+        button.disabled = false;
+        showToast(error.message, true);
+    }
 }
 
 async function deleteMeeting() {
@@ -1302,6 +1581,7 @@ function copyText(elementId) {
 
 // Transcript search: every typed word must appear in the line.
 function filterTranscript() {
+    clearTranscriptReview();
     const rawQuery = document.getElementById('transcript-search').value.toLowerCase().trim();
     const searchTerms = rawQuery.split(/\s+/).filter(t => t.length > 0);
     const cards = document.querySelectorAll('#transcript .transcript-card');
@@ -1416,7 +1696,8 @@ function userRow(u, meId, executives) {
     const team = u.roleId === 2 ? `Leads ${u.teamSize} ${u.teamSize === 1 ? 'person' : 'people'}`
         : u.roleId === 3 ? (u.executive ? `In ${u.executive}'s team` : 'Not in a team') : '';
     main.append(name, el('p', 'user-meta num', [
-        u.email || 'No email', team,
+        u.email || 'No email', u.companyTitle || 'No company job title', team,
+        u.voiceEnrolledAt ? 'Voice enrolled ' + formatWhen(u.voiceEnrolledAt) : 'Voice enrollment needed',
         `${u.meetings} meeting${u.meetings === 1 ? '' : 's'}`,
         u.lastLogin ? `Last sign-in ${formatWhen(u.lastLogin)}` : 'Never signed in'
     ].filter(Boolean).join(' · ')));
@@ -1439,6 +1720,18 @@ function userRow(u, meId, executives) {
         actions.appendChild(pick);
     }
     act(u.id === meId ? 'Change my password' : 'Reset password', () => openPasswordDialog(u, u.id === meId));
+    act('Edit job title', () => {
+        const companyTitle = prompt('Company job title', u.companyTitle || '');
+        if (companyTitle !== null) {
+            adminAction(() => api('PATCH', '/api/admin/users/' + u.id, { companyTitle }), 'Job title updated');
+        }
+    });
+    act(u.voiceEnrolledAt ? 'Replace voice' : 'Enroll voice', () => openVoiceDialog(u));
+    if (u.voiceEnrolledAt) act('Remove voice', () => {
+        if (confirm('Remove this account’s voice enrollment?')) {
+            adminAction(() => api('PATCH', '/api/admin/users/' + u.id, { removeVoice: true }), 'Voice enrollment removed');
+        }
+    });
     if (u.locked) act('Unlock account', () => adminAction(() => api('PATCH', `/api/admin/users/${u.id}`, { unlock: true }), 'Account unlocked'));
     if (u.id !== meId && u.roleId !== 1) {
         act(u.roleId === 2 ? 'Change to Normal User' : 'Promote to Executive',
@@ -1466,13 +1759,6 @@ function teamBlock(title, members) {
     return block;
 }
 
-function syncNewTeam() {
-    const isExec = document.getElementById('new-role').value === '2';
-    const pick = document.getElementById('new-team');
-    pick.disabled = isExec;
-    if (isExec) pick.value = '';
-}
-
 async function renderAdmin() {
     if (!document.getElementById('view-admin')) return;
     let data;
@@ -1487,12 +1773,6 @@ async function renderAdmin() {
     document.getElementById('adm-db-size').textContent = data.database.size;
 
     const executives = data.users.filter(u => u.roleId === 2 && u.isActive);
-    const teamPick = document.getElementById('new-team');
-    const chosen = teamPick.value;
-    teamPick.replaceChildren(new Option('No team', ''), ...executives.map(x => new Option(`${x.username}'s team`, x.id)));
-    teamPick.value = chosen;
-    syncNewTeam();
-
     const normals = data.users.filter(u => u.roleId === 3);
     const teams = document.getElementById('admin-teams');
     teams.replaceChildren(
@@ -1542,19 +1822,167 @@ if (addUserForm) {
         const errorEl = document.getElementById('add-user-error');
         errorEl.textContent = '';
         try {
-            await api('POST', '/api/admin/users', {
-                username: document.getElementById('new-username').value,
+            const username = document.getElementById('new-username').value.trim();
+            const created = await api('POST', '/api/admin/users', {
+                username,
                 email: document.getElementById('new-email').value,
                 password: document.getElementById('new-password').value,
+                companyTitle: document.getElementById('new-company-title').value,
                 roleId: Number(document.getElementById('new-role').value),
-                executiveId: Number(document.getElementById('new-team').value) || null
             });
             addUserForm.reset();
             showToast('Account created');
             renderAdmin();
+            openVoiceDialog({ id: created.id, username });
         } catch (error) { errorEl.textContent = error.message; }
     });
 }
+
+const voiceDialog = document.getElementById('voice-dialog');
+const voiceStatus = document.getElementById('voice-status');
+const voiceSave = document.getElementById('voice-save');
+const voiceRecord = document.getElementById('voice-record');
+const voiceUpload = document.getElementById('voice-upload');
+const voicePreview = document.getElementById('voice-preview');
+let voiceUser = null;
+let voiceFile = null;
+let voiceCapture = null;
+let voicePreviewUrl = null;
+
+function prepareVoice(file, status = '') {
+    voicePreview.pause();
+    if (voicePreviewUrl) URL.revokeObjectURL(voicePreviewUrl);
+    voiceFile = file;
+    voicePreviewUrl = file ? URL.createObjectURL(file) : null;
+    if (voicePreviewUrl) voicePreview.src = voicePreviewUrl;
+    else voicePreview.removeAttribute('src');
+    voicePreview.hidden = !file;
+    voiceSave.disabled = !file;
+    voiceStatus.textContent = status;
+}
+
+function openVoiceDialog(user) {
+    voiceUser = user;
+    voiceUpload.value = '';
+    voiceRecord.disabled = false;
+    voiceRecord.textContent = 'Record voice';
+    voiceUpload.disabled = false;
+    document.getElementById('voice-title').textContent = 'Enroll voice for ' + user.username;
+    prepareVoice(null);
+    voiceDialog.showModal();
+}
+
+voiceUpload.onchange = async () => {
+    const file = voiceUpload.files[0];
+    voiceRecord.disabled = false;
+    if (!file) { prepareVoice(null); return; }
+    if (file.size > 25 * 1024 * 1024) {
+        prepareVoice(null, 'Choose a voice sample no larger than 25 MB.');
+        return;
+    }
+    if (/\.(wav|wave|mp3|flac|ogg|oga|opus|aif|aiff)$/i.test(file.name)) {
+        prepareVoice(file, file.name);
+        return;
+    }
+    const user = voiceUser;
+    prepareVoice(null, 'Preparing ' + file.name + '…');
+    voiceRecord.disabled = true;
+    let context;
+    try {
+        context = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await context.decodeAudioData(await file.arrayBuffer());
+        if (decoded.duration < 3 || decoded.duration > 60) throw new Error('Voice samples must be between 3 and 60 seconds.');
+        const render = new OfflineAudioContext(1, Math.ceil(decoded.duration * ENROLL_RATE), ENROLL_RATE);
+        const source = render.createBufferSource();
+        source.buffer = decoded;
+        source.connect(render.destination);
+        source.start();
+        const audio = await render.startRendering();
+        if (voiceUser === user && voiceUpload.files[0] === file) {
+            prepareVoice(new File([encodeWav(audio.getChannelData(0), ENROLL_RATE)], 'voice.wav', { type: 'audio/wav' }),
+                file.name + ' · ' + decoded.duration.toFixed(1) + ' seconds');
+        }
+    } catch (error) {
+        if (voiceUser === user && voiceUpload.files[0] === file) {
+            prepareVoice(null, error.message.startsWith('Voice samples') ? error.message : 'This format could not be read. Try WAV or MP3.');
+        }
+    } finally {
+        if (context) await context.close().catch(() => {});
+        if (voiceUser === user && voiceUpload.files[0] === file) voiceRecord.disabled = false;
+    }
+};
+
+voiceRecord.onclick = async () => {
+    if (voiceCapture) { voiceCapture.capture.stop(); return; }
+    const user = voiceUser;
+    voiceRecord.disabled = true;
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, noiseSuppression: false } });
+        if (!voiceDialog.open || voiceUser !== user) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+        }
+        const capture = createPcmCapture(stream);
+        const recording = { capture, stream, timer: setTimeout(() => capture.stop(), ENROLL_SECONDS * 1000) };
+        voiceCapture = recording;
+        voiceUpload.disabled = true;
+        voiceSave.disabled = true;
+        voiceStatus.textContent = 'Recording…';
+        voiceRecord.textContent = 'Stop recording';
+        capture.onstop = () => {
+            clearTimeout(recording.timer);
+            stream.getTracks().forEach(track => track.stop());
+            if (voiceCapture !== recording) return;
+            voiceCapture = null;
+            voiceUpload.disabled = false;
+            voiceRecord.textContent = 'Record again';
+            try {
+                const wav = pcmToWav16k(capture.pcm, capture.sampleRate);
+                if (wav.duration < 3) prepareVoice(null, 'Record at least three seconds.');
+                else prepareVoice(new File([wav.blob], 'voice.wav', { type: 'audio/wav' }),
+                    wav.duration.toFixed(1) + ' seconds recorded');
+            } catch {
+                prepareVoice(null, 'Could not process that sample. Try recording again or upload a file.');
+            }
+        };
+    } catch {
+        stream?.getTracks().forEach(track => track.stop());
+        voiceStatus.textContent = 'The microphone is unavailable. You can upload a recording instead.';
+    } finally {
+        if (voiceUser === user) voiceRecord.disabled = false;
+    }
+};
+
+voiceDialog.addEventListener('close', () => {
+    voiceUser = null;
+    const recording = voiceCapture;
+    voiceCapture = null;
+    recording?.capture.stop();
+    prepareVoice(null);
+});
+
+document.getElementById('voice-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!voiceUser || !voiceFile || voiceCapture) return;
+    const user = voiceUser;
+    const body = new FormData();
+    body.append('voice', voiceFile);
+    voiceSave.disabled = voiceRecord.disabled = voiceUpload.disabled = true;
+    voiceStatus.textContent = 'Enrolling voice…';
+    try {
+        const response = await fetch('/api/admin/users/' + user.id + '/voice', { method: 'POST', body });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Voice enrollment failed.');
+        if (voiceUser === user) voiceDialog.close();
+        showToast('Voice enrolled');
+        renderAdmin();
+    } catch (error) {
+        if (voiceUser === user) voiceStatus.textContent = error.message;
+    } finally {
+        if (voiceUser === user) voiceSave.disabled = voiceRecord.disabled = voiceUpload.disabled = false;
+    }
+});
 
 // ---------------------------------------------------------------------------
 // Ask (meeting chat): this meeting, or all meetings the user may read
@@ -2041,8 +2469,7 @@ if (graphSvg) {
 // ---------------------------------------------------------------------------
 // First paint: one orchestrated entrance
 // ---------------------------------------------------------------------------
-addSpeaker(false);
-addSpeaker(false);
+if (speakerList) renderAttendees();
 renderDashboard();
 refreshReports();
 if (IS_ADMIN) switchView('admin'); // Admins land on account management, not on meetings

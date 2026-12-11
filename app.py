@@ -19,7 +19,7 @@ import eagle_diar
 import accounts
 import chat
 import graph
-from db import init_db
+from db import audit, connect, init_db
 from insights import generate_insights
 from alignment import (
     align_transcript_words,
@@ -231,7 +231,7 @@ def transcribe_audio(audio_path):
 # EAGLE speaker diarization (enrolled voices)
 # --------------------------------------------------
 
-def diarize_audio(audio_path, enrollment_paths, voices=None):
+def diarize_audio(audio_path, enrollment_paths, voices=None, *, saved_voices=None):
     """Return speaker turns with start/end timestamps.
 
     enrollment_paths maps each speaker's name to a short recording of
@@ -251,13 +251,13 @@ def diarize_audio(audio_path, enrollment_paths, voices=None):
             )
 
     embed = eagle_diar.make_embedder(torch.device(DEVICE))
+    new_vectors = {name: embed([sample])[0].tolist() for name, sample in enrollments.items()}
     if voices is not None:
-        # Each speaker's voice fingerprint, to recognise the same person in later meetings.
-        voices.update({name: embed([sample])[0].tolist() for name, sample in enrollments.items()})
-    return eagle_diar.diarize(load_audio(audio_path), enrollments, embed)
+        voices.update(new_vectors)
+    return eagle_diar.diarize_vectors(load_audio(audio_path), {**(saved_voices or {}), **new_vectors}, embed)
 
 
-def read_enrollment_form(form, files):
+def read_enrollment_form(form, files, *, allow_empty=False):
     """Read speaker names and voice samples from the upload form.
 
     Returns (speakers, error). speakers is a list of (name, file).
@@ -266,7 +266,7 @@ def read_enrollment_form(form, files):
     names = [name.strip() for name in form.getlist("speaker_name")]
     samples = files.getlist("speaker_sample")
 
-    if not names:
+    if not names and not allow_empty:
         return None, "Record a voice sample for at least one speaker."
 
     if len(names) > MAX_SPEAKERS:
@@ -282,6 +282,85 @@ def read_enrollment_form(form, files):
         return None, "Speaker names must be different."
 
     return list(zip(names, samples)), None
+
+
+@app.route("/api/admin/users/<int:user_id>/voice", methods=["POST"])
+@accounts.admin_required
+def enroll_user_voice(user_id):
+    sample = request.files.get("voice")
+    if sample is None or not sample.filename:
+        return jsonify({"error": "Record or upload a voice sample."}), 400
+    if sample.stream.seek(0, 2) > 25 * 1024 * 1024:
+        return jsonify({"error": "Voice samples must be 25 MB or smaller."}), 400
+    sample.stream.seek(0)
+    try:
+        info = sf.info(sample.stream)
+        if not MIN_ENROLL_SECONDS <= info.duration <= 60:
+            return jsonify({"error": "Voice samples must be between 3 and 60 seconds."}), 400
+        sample.stream.seek(0)
+        audio = load_audio(sample.stream)
+    except (sf.LibsndfileError, ValueError):
+        return jsonify({"error": "Upload a readable audio file such as WAV, MP3, FLAC or OGG."}), 400
+    if sum(end - start for start, end in eagle_diar.energy_regions(audio)) < 2:
+        return jsonify({"error": "The sample needs audible speech. Record one person in a quiet room."}), 400
+    try:
+        embedding = eagle_diar.make_embedder(torch.device(DEVICE))([audio])[0].tolist()
+    except Exception:
+        app.logger.exception("Voice enrollment failed")
+        return jsonify({"error": "The speaker model could not enroll this voice."}), 503
+    with connect() as conn:
+        user = conn.execute(
+            "UPDATE users SET voice_embedding = %s, voice_model = %s, voice_enrolled_at = now()"
+            " WHERE id = %s RETURNING username",
+            (embedding, eagle_diar.REDIMNET_MODEL, user_id),
+        ).fetchone()
+        if user is None:
+            return jsonify({"error": "Account not found."}), 404
+        audit(conn, "voice_enrolled", user["username"], actor=g.user)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/directory")
+@accounts.member_required
+def speaker_directory():
+    with connect() as conn:
+        people = conn.execute(
+            'SELECT id, username, company_title AS "companyTitle", role_id AS "roleId" FROM users'
+            " WHERE is_active AND role_id IN (2, 3) AND voice_embedding IS NOT NULL AND voice_model = %s"
+            " ORDER BY lower(username)", (eagle_diar.REDIMNET_MODEL,),
+        ).fetchall()
+    return jsonify(people)
+
+
+def meeting_roster(form):
+    values = form.getlist("attendee_id")
+    if len(values) > MAX_SPEAKERS or any(not v.isascii() or not v.isdecimal() or len(v) > 18 for v in values):
+        raise ValueError("Select valid attendees from the speaker directory.")
+    ids = [int(v) for v in values]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Each attendee can be added only once.")
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, username, company_title, role_id, voice_embedding FROM users"
+            " WHERE id = ANY(%s) AND is_active AND role_id IN (2, 3)"
+            " AND voice_embedding IS NOT NULL AND voice_model = %s",
+            (ids, eagle_diar.REDIMNET_MODEL),
+        ).fetchall()
+    by_id = {row["id"]: row for row in rows}
+    if len(by_id) != len(ids):
+        raise ValueError("Every registered attendee needs a current voice enrollment from an admin.")
+    attendees = [by_id[i] for i in ids]
+    executives = [a["id"] for a in attendees if a["role_id"] == accounts.EXECUTIVE]
+    if g.user["role_id"] == accounts.EXECUTIVE and g.user["id"] not in executives:
+        raise ValueError("Add yourself as an enrolled attendee before analyzing an executive meeting.")
+    reviewer = form.get("reviewer_id", "")
+    if reviewer:
+        if reviewer not in {str(i) for i in executives}:
+            raise ValueError("The reviewer must be an executive who attended the meeting.")
+        return attendees, int(reviewer)
+    if len(executives) > 1:
+        raise ValueError("Choose which attending executive will review and publish this report.")
+    return attendees, next(iter(executives), None)
 
 
 # --------------------------------------------------
@@ -316,10 +395,17 @@ def analyze():
         }), 400
 
     # EAGLE needs every speaker's name and a short voice sample.
-    speakers, error = read_enrollment_form(request.form, request.files)
-
+    try:
+        attendees, reviewer_id = meeting_roster(request.form)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    speakers, error = read_enrollment_form(request.form, request.files, allow_empty=bool(attendees))
     if error:
         return jsonify({"error": error}), 400
+    saved_voices = {a["username"]: a["voice_embedding"] for a in attendees}
+    speaker_names = [*saved_voices, *(name for name, _ in speakers)]
+    if len(speaker_names) > MAX_SPEAKERS or len(speaker_names) != len({name.casefold() for name in speaker_names}):
+        return jsonify({"error": f"Use up to {MAX_SPEAKERS} speakers with different names."}), 400
 
     # Generate a unique filename for the uploaded recording.
     extension = Path(
@@ -356,7 +442,10 @@ def analyze():
         # ------------------------------------------
 
         voices = {}
-        speaker_segments = diarize_audio(filepath, enrollment_paths, voices)
+        speaker_segments = (
+            diarize_audio(filepath, enrollment_paths, voices, saved_voices=saved_voices)
+            if saved_voices else diarize_audio(filepath, enrollment_paths, voices)
+        )
 
         # ------------------------------------------
         # Step 3: Summary, decisions and action items from the local LLM
@@ -433,7 +522,7 @@ def analyze():
 
         # Preserve the original EAGLE segments and the enrolled names.
         result["speaker_segments"] = speaker_segments
-        result["speakers"] = list(enrollment_paths)
+        result["speakers"] = speaker_names
 
         # Save for the signed-in user; a database error must not discard the analysis.
         # The recording is kept for playback only when the user ticked "Keep recording".
@@ -442,7 +531,9 @@ def analyze():
             if request.form.get("keep_audio") == "1":
                 kept = f"{uuid.uuid4().hex}{extension}"
                 filepath.replace(accounts.RECORDINGS_DIR / kept)
-            result["meeting_id"] = accounts.save_meeting(g.user["id"], file.filename, result, kept)
+            result["meeting_id"] = accounts.save_meeting(
+                g.user["id"], file.filename, result, kept, attendees, reviewer_id,
+            )
         except Exception:
             app.logger.exception("Saving the meeting failed")
             if kept:
@@ -453,6 +544,8 @@ def analyze():
             except Exception:  # the graph still links speakers by name when it is opened
                 app.logger.exception("Linking speakers to people failed")
 
+        result.pop("decisions", None)
+        result.pop("action_items", None)
         return jsonify(result)
 
     except Exception as error:

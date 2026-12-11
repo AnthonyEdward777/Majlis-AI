@@ -26,9 +26,10 @@ AI API is called.
 
 ## 2. The `/analyze` pipeline, in order
 
-1. **Upload and validation.** One meeting recording, plus each speaker's name and a voice sample recorded in
-   the browser (1–20 speakers, each sample at least 3 s, names must be different). Unreadable or empty audio
-   gets a 400. Files go to `uploads/` under random names and are deleted in `finally`.
+1. **Upload and validation.** One meeting recording with up to 20 speakers. Select employees who attended
+   from the directory of voices enrolled by an admin. Guest speakers use a name and a per-meeting sample.
+   The uploader selects the reviewer when several executives attended. Files go to `uploads/` under random
+   names and are deleted in `finally` unless the meeting recording was kept for playback.
 2. **ASR.** `transcribe_audio()` in `app.py` uses the Cohere checkpoint `CohereLabs/cohere-transcribe-arabic-07-2026`
    through `transformers` (`CohereAsrForConditionalGeneration`). Audio is loaded as mono 16 kHz
    (`soundfile` + `soxr`). Chunks are encoded `TRANSCRIBE_CHUNKS_PER_BATCH=2` at a time to cap memory. The
@@ -73,6 +74,12 @@ PostgreSQL 17. The schema is in `db.py` and described in `docs/DATABASE.md`. Tab
 `meetings`, `speakers`, `transcripts`, `decisions`, `action_items`, `audit_log`. Roles: 1 Admin, 2 Executive,
 3 Normal User. Admins can't upload or read meetings.
 The first visit shows a one-time setup page that creates the admin.
+
+Admins can set company job titles independently of account permissions. They can record or upload a short
+voice sample. The employee account stores its ReDimNet2 embedding and enrollment date.
+Team membership grants no report access. Executives need an attendee entry even for their own uploads.
+Reports created before attendee tracking have no executive reviewer. The selected attending executive can
+edit the private draft and publish it. Other readers see the last published version and its edit history.
 
 ## 6. Environment
 

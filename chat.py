@@ -125,7 +125,7 @@ def embed(texts):
 
 def index_meeting(conn, meeting_id):
     """(Re)build one meeting's search pieces unless they are current. Runs inside the caller's transaction."""
-    meeting = conn.execute("SELECT title, summary, chat_indexed FROM meetings WHERE id = %s FOR UPDATE",
+    meeting = conn.execute("SELECT title, summary, chat_indexed, insights_published_at FROM meetings WHERE id = %s FOR UPDATE",
                            (meeting_id,)).fetchone()  # the row lock stops two requests indexing it twice
     if meeting is None or meeting["chat_indexed"]:
         return
@@ -139,12 +139,13 @@ def index_meeting(conn, meeting_id):
         pieces.append((line["id"], f"{meeting['title']}\n" + "\n".join(around)))
     if meeting["summary"]:
         pieces.append((None, f"{meeting['title']}\nSummary: {meeting['summary']}"))
-    for d in conn.execute("SELECT description FROM decisions WHERE meeting_id = %s", (meeting_id,)):
-        pieces.append((None, f"{meeting['title']}\nDecision: {d['description']}"))
-    for a in conn.execute("SELECT description, responsible_person, deadline FROM action_items WHERE meeting_id = %s",
-                          (meeting_id,)):
-        pieces.append((None, f"{meeting['title']}\nAction item: {a['description']}"
-                             f" (responsible: {a['responsible_person'] or '-'}, deadline: {a['deadline'] or '-'})"))
+    if meeting["insights_published_at"]:
+        for d in conn.execute("SELECT description FROM decisions WHERE meeting_id = %s", (meeting_id,)):
+            pieces.append((None, f"{meeting['title']}\nDecision: {d['description']}"))
+        for a in conn.execute("SELECT description, responsible_person, deadline FROM action_items WHERE meeting_id = %s",
+                              (meeting_id,)):
+            pieces.append((None, f"{meeting['title']}\nAction item: {a['description']}"
+                                 f" (responsible: {a['responsible_person'] or '-'}, deadline: {a['deadline'] or '-'})"))
     conn.execute("DELETE FROM chat_chunks WHERE meeting_id = %s", (meeting_id,))
     if pieces:
         vectors = embed([text for _, text in pieces])

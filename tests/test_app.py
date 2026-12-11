@@ -2,10 +2,14 @@ import importlib
 import io
 import unittest
 import wave
+from array import array
+from math import sin, tau
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import _testdb
+import numpy as np
+from test_accounts import add_user, setup_admin, sign_in, user_id
 
 app = importlib.import_module("app")
 
@@ -204,12 +208,81 @@ class AnalyzeRouteTests(unittest.TestCase):
         saved = client.get(f"/api/reports/{meeting_id}").get_json()
         self.assertEqual(saved["fileName"], "standup.wav")
         self.assertEqual(saved["speakers"], 2)
-        self.assertEqual(saved["decisions"], ["نقرر"])
-        self.assertEqual(saved["actionItems"][0]["responsiblePerson"], "سارة")
+        self.assertEqual(saved["decisions"], [])
+        self.assertEqual(saved["actionItems"], [])
+        self.assertFalse(saved["insightsPublished"])
+        self.assertNotIn("decisions", response.get_json())
         self.assertEqual(saved["title"], "standup")
         self.assertEqual(saved["duration"], 5.0)
         self.assertEqual([(l["speaker"], l["start"], l["text"]) for l in saved["lines"]],
                          [("SPEAKER_00", 0.0, "مرحبا"), ("SPEAKER_01", 2.5, "أهلا")])
+
+
+class RegisteredSpeakerTests(unittest.TestCase):
+    def setUp(self):
+        _testdb.reset()
+        self.admin = setup_admin()
+        add_user(self.admin, "lead", roleId=2, companyTitle="CMO")
+        add_user(self.admin, "ann", executiveId=user_id("lead"))
+        add_user(self.admin, "outsider", roleId=2)
+        self.lead_id = user_id("lead")
+
+    def enroll(self, user, client=None):
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as recording:
+            recording.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            recording.writeframes(array("h", (int(8000 * sin(tau * 200 * i / 16000)) for i in range(64000))).tobytes())
+        with patch.object(app.eagle_diar, "make_embedder", return_value=lambda samples: np.array([[1., 0.]])):
+            return (client or self.admin).post(
+                f"/api/admin/users/{user_id(user)}/voice",
+                data={"voice": (io.BytesIO(buffer.getvalue()), "enrollment.wav")},
+            )
+
+    def test_admin_enrolls_voice_and_directory_exposes_only_profile_fields(self):
+        ann = sign_in("ann")
+        self.assertEqual(self.enroll("lead", ann).status_code, 403)
+        self.assertEqual(self.enroll("lead").status_code, 200)
+        self.assertEqual(ann.get("/api/directory").get_json(), [
+            {"id": self.lead_id, "username": "lead", "companyTitle": "CMO", "roleId": 2},
+        ])
+        self.assertEqual(self.admin.patch(f"/api/admin/users/{self.lead_id}", json={
+            "companyTitle": "CEO", "removeVoice": True,
+        }).status_code, 200)
+        self.assertEqual(ann.get("/api/directory").get_json(), [])
+
+    def test_analysis_links_the_enrolled_attendee_and_uses_saved_voice(self):
+        self.assertEqual(self.enroll("lead").status_code, 200)
+        ann = sign_in("ann")
+        turns = [{"speaker": "lead", "start": 0.0, "end": 2.0, "text": "hi"}]
+        with (
+            patch.object(app, "transcribe_audio", return_value="hi"),
+            patch.object(app, "diarize_audio", return_value=turns) as diarize,
+            patch.object(app, "generate_insights", return_value={"summary": "s", "decisions": ["Draft"], "action_items": []}),
+            patch.object(app, "align_transcript_words", return_value={"words": [], "skipped_words": []}),
+            patch.object(app, "assign_speakers_to_words", return_value=[]),
+            patch.object(app, "group_words_by_speaker_turn", return_value=turns),
+        ):
+            response = ann.post("/analyze", data={"audio": (io.BytesIO(wav_bytes()), "m.wav"),
+                                                   "attendee_id": [str(self.lead_id)]})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(diarize.call_args.kwargs["saved_voices"], {"lead": [1.0, 0.0]})
+        url = "/api/reports/" + str(response.get_json()["meeting_id"])
+        self.assertTrue(sign_in("lead").get(url).get_json()["canReview"])
+        self.assertEqual(sign_in("lead").get(url).get_json()["decisions"], ["Draft"])
+        self.assertEqual(ann.get(url).get_json()["decisions"], [])
+        self.assertEqual(sign_in("outsider").get(url).status_code, 404)
+
+    def test_unenrolled_attendees_and_non_attending_reviewers_are_rejected(self):
+        ann = sign_in("ann")
+        response = ann.post("/analyze", data={"audio": (io.BytesIO(wav_bytes()), "m.wav"),
+                                               "attendee_id": [str(self.lead_id)]})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.enroll("lead").status_code, 200)
+        self.assertEqual(self.enroll("outsider").status_code, 200)
+        response = ann.post("/analyze", data={"audio": (io.BytesIO(wav_bytes()), "m.wav"),
+                                               "attendee_id": [str(self.lead_id)],
+                                               "reviewer_id": str(user_id("outsider"))})
+        self.assertEqual(response.status_code, 400)
 
 
 class SpellOutNumbersTests(unittest.TestCase):
