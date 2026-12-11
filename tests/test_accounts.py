@@ -262,6 +262,53 @@ class TeamAndRoleTests(unittest.TestCase):
         self.assertEqual(export["decisions"], ["Ship it"])
         self.assertEqual(len(export["insightEdits"]), 1)
 
+    def test_without_an_executive_insights_show_at_once_and_stay_read_only(self):
+        import accounts
+        add_user(self.admin, "cara", executiveId=user_id("boss1"))
+        mid = accounts.save_meeting(user_id("ann"), "team.wav", {
+            "speaker_transcript": LINES, "decisions": ["Use the new template"],
+            "action_items": [{"description": "Share the notes", "responsible_person": "Cara", "deadline": "Monday"}],
+        }, attendees=[attendee("ann"), attendee("cara")])
+        url = f"/api/reports/{mid}"
+        for name in ("ann", "cara"):
+            report = sign_in(name).get(url).get_json()
+            self.assertEqual(report["decisions"], ["Use the new template"])
+            self.assertEqual((report["actionItems"][0]["responsiblePerson"], report["actionItems"][0]["deadline"]),
+                             ("Cara", "Monday"))
+            self.assertFalse(report["reviewRequired"])
+            self.assertFalse(report["canReview"])
+        ann, cara = sign_in("ann"), sign_in("cara")
+        body = {"revision": 0, "decisions": ["Changed"], "actionItems": []}
+        self.assertEqual(ann.patch(url, json=body).status_code, 403)
+        self.assertEqual(ann.patch(url + "/insights", json=body).status_code, 403)
+        self.assertEqual(cara.patch(url + "/insights", json=body).status_code, 403)
+        self.assertEqual(ann.post(url + "/insights", json={"revision": 0}).status_code, 403)
+        self.assertEqual(ann.post(url + "/regenerate").status_code, 403)
+        self.assertEqual(ann.get(url).get_json()["decisions"], ["Use the new template"])
+        self.assertEqual(ann.get(url + "/export").get_json()["decisions"], ["Use the new template"])
+        # A meeting with an executive still waits for the reviewer.
+        reviewed = ann.get(f"/api/reports/{self.mid}").get_json()
+        self.assertTrue(reviewed["reviewRequired"])
+        self.assertEqual(reviewed["decisions"], [])
+
+    def test_existing_unreviewed_meetings_are_shown_after_upgrade(self):
+        import accounts
+        from db import init_db
+        mid = accounts.save_meeting(user_id("ann"), "old.wav", {"speaker_transcript": LINES})
+        with connect() as conn:  # as stored before this change: a draft nobody could publish
+            conn.execute("DELETE FROM decisions WHERE meeting_id = %s", (mid,))
+            conn.execute("UPDATE meetings SET insights_published_at = NULL, insights_published_revision = NULL,"
+                         " insights_draft = %s WHERE id = %s",
+                         ('{"decisions": ["Old decision"], "actionItems": [{"description": "Old task"}]}', mid))
+        self.assertEqual(sign_in("ann").get(f"/api/reports/{mid}").get_json()["decisions"], [])
+        init_db()
+        init_db()  # running twice must not duplicate anything
+        report = sign_in("ann").get(f"/api/reports/{mid}").get_json()
+        self.assertEqual(report["decisions"], ["Old decision"])
+        self.assertEqual([a["description"] for a in report["actionItems"]], ["Old task"])
+        self.assertFalse(report["reviewRequired"])
+        self.assertEqual(sign_in("ann").get(f"/api/reports/{self.mid}").get_json()["decisions"], [])
+
     def test_review_links_exact_original_deadline_after_publication(self):
         import accounts
         normal, executive = sign_in("ann"), sign_in("boss1")

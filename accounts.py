@@ -219,6 +219,12 @@ def save_meeting(user_id, file_name, result, audio_path=None, attendees=None, re
                 [(meeting_id, speaker_ids[l.get("speaker") or "UNKNOWN"], i, l.get("text") or "",
                   l.get("start"), l.get("end"), _word_times(l)) for i, l in enumerate(lines)],
             )
+        if reviewer_id is None:
+            # No executive attended: nobody reviews, so attendees see the AI lists right away (read-only).
+            draft = _draft_insights(result)
+            _store_insights(conn, meeting_id, draft["decisions"], draft["actionItems"])
+            conn.execute("UPDATE meetings SET insights_published_at = now(), insights_published_revision = 0"
+                         " WHERE id = %s", (meeting_id,))
     return meeting_id
 
 
@@ -277,6 +283,8 @@ def _meeting_json(row):
         "mine": row["user_id"] == g.user["id"],
         "canReview": can_review,
         "insightsPublished": row["insights_published_at"] is not None,
+        # Lists published without a reviewer (no executive attended) need no review panel.
+        "reviewRequired": row["reviewer_id"] is not None or row["insights_published_by"] is not None,
         "hasUnpublishedInsights": can_review and row["insights_published_revision"] != row["insights_revision"],
     }
 

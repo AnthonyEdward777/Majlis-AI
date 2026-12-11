@@ -1352,6 +1352,8 @@ async function regenerateReport() {
 
 function renderInsightReview(report) {
     const reviewer = Boolean(report.canReview && !report.unsaved);
+    // No executive attended: the lists are shown as generated, with nothing to review or publish.
+    document.querySelector('#view-results .review-panel').hidden = report.reviewRequired === false;
     document.querySelectorAll('#view-results [data-reviewer]').forEach(button => { button.hidden = !reviewer; });
     document.getElementById('publish-insights').disabled = reviewer && !report.hasUnpublishedInsights;
     const status = document.getElementById('review-status');

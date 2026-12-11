@@ -172,6 +172,24 @@ UPDATE meetings m SET insights_draft = jsonb_build_object(
         'description', a.description, 'responsiblePerson', a.responsible_person, 'deadline', a.deadline
     ) ORDER BY a.id) FROM action_items a WHERE a.meeting_id = m.id), '[]'::jsonb)
 ), chat_indexed = FALSE WHERE m.insights_draft IS NULL;
+
+-- Meetings without an executive reviewer need no review: show their AI lists as generated (read-only).
+CREATE TEMP TABLE unreviewed ON COMMIT DROP AS
+    SELECT id, insights_draft, insights_revision FROM meetings
+    WHERE reviewer_id IS NULL AND insights_published_at IS NULL;
+DELETE FROM decisions WHERE meeting_id IN (SELECT id FROM unreviewed);
+DELETE FROM action_items WHERE meeting_id IN (SELECT id FROM unreviewed);
+INSERT INTO decisions (meeting_id, description)
+    SELECT u.id, d.value #>> '{}' FROM unreviewed u
+    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(u.insights_draft->'decisions', '[]'::jsonb)) WITH ORDINALITY d(value, n)
+    ORDER BY u.id, d.n;
+INSERT INTO action_items (meeting_id, description, responsible_person, deadline)
+    SELECT u.id, a.value->>'description', COALESCE(a.value->>'responsiblePerson', ''), COALESCE(a.value->>'deadline', '')
+    FROM unreviewed u
+    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(u.insights_draft->'actionItems', '[]'::jsonb)) WITH ORDINALITY a(value, n)
+    ORDER BY u.id, a.n;
+UPDATE meetings m SET insights_published_at = now(), insights_published_revision = u.insights_revision,
+    chat_indexed = FALSE FROM unreviewed u WHERE m.id = u.id;
 """
 
 # Databases created by the earlier prototype (users.is_admin, utterances) are rebuilt once.
